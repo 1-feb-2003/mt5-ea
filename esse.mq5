@@ -2,16 +2,18 @@
 //|                                            SMC_Scalper_Cent.mq5  |
 //|            SMC + EMA Flow Scalper untuk XAUUSDc / akun cent     |
 //|            Timeframe sinyal : M1 (evaluasi tiap tick)           |
-//|            Default TP 1.00 / SL 2.00 harga XAU (mode harga)     |
+//|            TP selalu = SL (default 2.00 harga XAU, mode harga)  |
 //+------------------------------------------------------------------+
 #property copyright "Freecode"
-#property version   "2.02"
+#property version   "2.04"
 #property description "SMC + EMA Flow Scalper untuk akun cent / XAUUSDc."
 #property description "Mode flow: EMA 9/21/50 + bias struktur SMC (BOS/CHoCH),"
 #property description "sinyal dicek tiap tick, maksimal 1 entry per bar M1."
 #property description "Mode retest: BOS/CHoCH + Order Block/FVG + retest (selektif)."
 #property description "v2.01: input lot diganti nama ke InpLotSize (default 0.01) agar nilai lama 0.05 tidak terbawa."
 #property description "v2.02: TP/SL dihitung dari harga trigger (BUY=Bid, SELL=Ask) supaya tidak keseret spread HFM Cent."
+#property description "v2.03: default TP disamakan dengan SL (2.00 / 2.00, rasio 1:1)."
+#property description "v2.04: TP selalu dihitung dari SL (input InpTPValue dihapus) agar TP = SL pasti sama."
 
 #include <Trade\Trade.mqh>
 
@@ -44,8 +46,7 @@ input int    InpDeviationPoints        = 20;         // Deviation / slippage (po
 
 input group "=== 2. Take Profit & Stop Loss ==="
 input ENUM_DIST_UNIT InpDistanceUnit   = DIST_PRICE; // Satuan TP/SL (harga XAU atau pips)
-input double InpTPValue                = 1.00;       // Take Profit (harga XAU atau pips)
-input double InpSLValue                = 2.00;       // Stop Loss (harga XAU atau pips)
+input double InpSLValue                = 2.00;       // Stop Loss (harga XAU atau pips) - TP otomatis = SL
 input double InpPipSizeOverride        = 0.0;        // 1 pip manual untuk mode PIPS (0=auto)
 
 input group "=== 3. Mode Sinyal & EMA ==="
@@ -178,15 +179,15 @@ string DirLabel(const int dir)
    return (dir > 0 ? "BUY" : "SELL");
 }
 
-// Konversi nilai input TP/SL ke jarak harga.
-double TPInputDistance()
-{
-   return (InpDistanceUnit == DIST_PRICE ? InpTPValue : InpTPValue * g_pip);
-}
-
 double SLInputDistance()
 {
    return (InpDistanceUnit == DIST_PRICE ? InpSLValue : InpSLValue * g_pip);
+}
+
+// TP selalu sama dengan SL (tidak ada input TP terpisah).
+double TPInputDistance()
+{
+   return SLInputDistance();
 }
 
 // Ubah jarak harga menjadi teks sesuai satuan input.
@@ -771,22 +772,21 @@ bool OpenTrade(const int dir, const string reason)
    // benar-benar memicu penutupan, sehingga tidak terasa "keseret" spread.
    double closeSide = (dir > 0 ? bid : ask);
 
-   double reqTPDist = TPInputDistance();
-   double reqSLDist = SLInputDistance();
-
+   // TP dan SL memakai SATU jarak yang sama (TP = SL).
    // Jarak minimum broker diukur dari harga sisi penutupan + 1 point.
    // TP diberi tambahan spread agar tetap di sisi profit dan lolos cek stop level
    // broker (BUY: TP harus di atas Ask; SELL: TP harus di bawah Bid).
+   double reqDist   = MathMax(TPInputDistance(), SLInputDistance()); // keduanya sama
    double minSLDist = g_minStopDist + g_point;
    double minTPDist = spread + g_minStopDist + g_point;
-   double effSLDist = MathMax(reqSLDist, minSLDist);
-   double effTPDist = MathMax(reqTPDist, minTPDist);
-   bool   adjusted  = (effSLDist > reqSLDist + 1e-9 || effTPDist > reqTPDist + 1e-9);
+   double effDist   = MathMax(reqDist, MathMax(minSLDist, minTPDist));
+   bool   adjusted  = (effDist > reqDist + 1e-9);
 
-   double sl = NormalizeDouble(dir > 0 ? closeSide - effSLDist : closeSide + effSLDist, g_digits);
-   double tp = NormalizeDouble(dir > 0 ? closeSide + effTPDist : closeSide - effTPDist, g_digits);
-   effSLDist = MathAbs(closeSide - sl);
-   effTPDist = MathAbs(tp - closeSide);
+   double sl = NormalizeDouble(dir > 0 ? closeSide - effDist : closeSide + effDist, g_digits);
+   double effSLDist = MathAbs(closeSide - sl);
+   // TP dihitung dari jarak SL yang sudah final supaya jaraknya persis sama.
+   double tp = NormalizeDouble(dir > 0 ? closeSide + effSLDist : closeSide - effSLDist, g_digits);
+   double effTPDist = effSLDist;
 
    if(effSLDist <= 0.0 || effTPDist <= 0.0)
    {
@@ -1300,15 +1300,14 @@ void UpdatePanel()
    double minTP   = spreadPrice + g_minStopDist + g_point;
    string modeTxt = (InpSignalMode == MODE_SMC_EMA_FLOW ? "SMC + EMA FLOW" : "SMC POI RETEST");
 
-   string txt = "=== SMC + EMA SCALPER CENT v2.02 ===\n";
+   string txt = "=== SMC + EMA SCALPER CENT v2.04 ===\n";
    txt += StringFormat("Simbol: %s | Chart: %s | Sinyal: M1 | Magic: %d | Mode: %s\n",
                        _Symbol, EnumToString(_Period), InpMagic, modeTxt);
    txt += StringFormat("Harga: %s / %s | Spread: %s (maks %s)\n",
                        DoubleToString(bid, g_digits), DoubleToString(ask, g_digits),
                        UnitValueText(spreadValue), UnitValueText(InpMaxSpreadValue));
-   txt += StringFormat("TP/SL: %s / %s | TP = %.2f x SL | Min broker: SL %s, TP %s\n",
+   txt += StringFormat("TP/SL: %s / %s | TP = SL (rasio 1:1) | Min broker: SL %s, TP %s\n",
                        DistanceText(reqTP), DistanceText(reqSL),
-                       (reqSL > 0.0 ? reqTP / reqSL : 0.0),
                        DistanceText(minSL), DistanceText(minTP));
    txt += "Trigger SL/TP: BUY di Bid (chart), SELL di Ask (chart+spread); level dihitung dari harga trigger.\n";
    txt += StringFormat("Balance: %.2f %s | %s\n", AccountInfoDouble(ACCOUNT_BALANCE), ccy, lotText);
@@ -1475,9 +1474,9 @@ int OnInit()
       Print("INIT GAGAL: InpMagic harus > 0.");
       return INIT_PARAMETERS_INCORRECT;
    }
-   if(InpTPValue <= 0.0 || InpSLValue <= 0.0)
+   if(InpSLValue <= 0.0)
    {
-      Print("INIT GAGAL: InpTPValue dan InpSLValue harus > 0.");
+      Print("INIT GAGAL: InpSLValue harus > 0 (TP otomatis mengikuti SL).");
       return INIT_PARAMETERS_INCORRECT;
    }
    if(InpPipSizeOverride < 0.0)
@@ -1622,10 +1621,8 @@ int OnInit()
       PrintFormat("PERHATIAN: SL/TP diminta (%s / %s) lebih kecil dari jarak minimum broker saat ini (SL min %s, TP min %s termasuk spread). Saat entry level akan dinaikkan otomatis dan rasio bisa berubah.",
                   DistanceText(reqSL), DistanceText(reqTP),
                   DistanceText(minSLDist), DistanceText(minTPDist));
-   if(reqTP != reqSL)
-      PrintFormat("INFO: TP %s, SL %s. Rasio TP/SL = %.2f (SL %.2f x TP).",
-                  DistanceText(reqTP), DistanceText(reqSL), (reqSL > 0.0 ? reqTP / reqSL : 0.0),
-                  (reqTP > 0.0 ? reqSL / reqTP : 0.0));
+   PrintFormat("INFO: TP = SL = %s (rasio 1:1). TP dihitung otomatis dari InpSLValue.",
+               DistanceText(reqSL));
    if(InpSignalMode == MODE_SMC_EMA_FLOW)
       PrintFormat("INFO: Mode SMC + EMA FLOW. Entry dicek tiap tick; EMA %d/%d/%d; wajib SMC bias=%s; maks 1 entry/bar=%s; tutup jika arah berbalik=%s.",
                   InpEMAFast, InpEMASlow, InpEMATrend, (InpRequireSMCBias ? "YA" : "TIDAK"),
@@ -1645,7 +1642,7 @@ int OnInit()
       PrintFormat("LOT AKTIF: auto risiko %.2f%% balance | lot simbol min %.2f, max %.2f, step %.4f",
                   InpRiskPercent, g_minLot, g_maxLot, g_lotStep);
 
-   PrintFormat("INIT OK v2.02: %s | %s | saldo %.2f %s | leverage 1:%d | pip %s | min stop %s | spread saat ini %s | TP %s | SL %s",
+   PrintFormat("INIT OK v2.04: %s | %s | saldo %.2f %s | leverage 1:%d | pip %s | min stop %s | spread saat ini %s | TP %s | SL %s",
                _Symbol, EnumToString(_Period), AccountInfoDouble(ACCOUNT_BALANCE),
                AccountInfoString(ACCOUNT_CURRENCY),
                (int)AccountInfoInteger(ACCOUNT_LEVERAGE), DoubleToString(g_pip, g_digits),
