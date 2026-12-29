@@ -4,7 +4,7 @@
 //|  "FX Cyber HUD Matrix v13 - Advanced Stop Edition"              |
 //+------------------------------------------------------------------+
 #property copyright "Cyber HUD Matrix v13 -> MQL5"
-#property version   "3.20"
+#property version   "3.21"
 #property description "FX Cyber M1 Scalper - auto trading EA from the Cyber HUD Matrix v13 logic."
 #property description "Always trades M1. Draws BUY/SELL arrows on the chart like the indicator."
 #property description "Includes an on-chart stats table (winrate, daily / monthly profit)."
@@ -47,8 +47,8 @@ input ENUM_CYB_ENTRY InpEntryMode = CYB_BREAKOUT; // Entry mode
 input bool   InpFade          = false;   // Fade: trade against the signal
 input double InpBreakoutATR   = 0.1;     // Breakout offset (x ATR)
 input double InpPullbackATR   = 0.8;     // Pullback offset (x ATR)
-input double InpSLatr         = 3.0;     // Stop loss (x ATR)
-input double InpTPatr         = 0.5;     // Take profit (x ATR)
+input double InpSLatr         = 3.0;     // Take profit distance (x ATR) -> dipakai untuk TP setelah swap
+input double InpTPatr         = 0.5;     // Stop loss distance (x ATR) -> dipakai untuk SL setelah swap
 input bool   InpUsePaExits    = false;   // Use PA exits (wick/stoch/pivot/chop)
 
 input group "=== 5. Trading ==="
@@ -153,9 +153,9 @@ int OnInit()
 
    FindPending();
 
-   PrintFormat("FX Cyber M1 Scalper v3.2 start | %s %s | lot=%s | SL=%.1f ATR TP=%.1f ATR | signal=%s | arrows=%s",
+   PrintFormat("FX Cyber M1 Scalper v3.21 start | %s %s | lot=%s | SL=%.1f ATR (InpTPatr) TP=%.1f ATR (InpSLatr) | signal=%s | arrows=%s",
                _Symbol, EnumToString(InpSignalTF), DoubleToString(InpLots, 2),
-               InpSLatr, InpTPatr, EnumToString(InpSignalMode),
+               InpTPatr, InpSLatr, EnumToString(InpSignalMode),
                (InpShowArrows ? "ON" : "OFF"));
    return INIT_SUCCEEDED;
 }
@@ -446,13 +446,14 @@ bool CalcSnap(Snap &s)
 
 //+------------------------------------------------------------------+
 //| Market entry (mode CYB_MARKET)                                   |
+//| SL/TP di-swap: SL pakai InpTPatr (dekat), TP pakai InpSLatr      |
 //+------------------------------------------------------------------+
 void OpenMarket(const int dir, const Snap &s)
 {
    double atr   = s.atrSlow;
    double price = (dir == 1) ? SymbolInfoDouble(_Symbol, SYMBOL_ASK) : SymbolInfoDouble(_Symbol, SYMBOL_BID);
-   double sl    = (dir == 1) ? price - InpSLatr * atr : price + InpSLatr * atr;
-   double tp    = (dir == 1) ? price + InpTPatr * atr : price - InpTPatr * atr;
+   double sl    = (dir == 1) ? price - InpTPatr * atr : price + InpTPatr * atr;  // swapped: SL = TP distance
+   double tp    = (dir == 1) ? price + InpSLatr * atr : price - InpSLatr * atr;  // swapped: TP = SL distance
    sl = NormalizeDouble(sl, _Digits);
    tp = NormalizeDouble(tp, _Digits);
    bool ok = (dir == 1) ? trade.Buy(InpLots, _Symbol, 0.0, sl, tp, "CYBER BUY")
@@ -466,6 +467,7 @@ void OpenMarket(const int dir, const Snap &s)
 
 //+------------------------------------------------------------------+
 //| Place pending order: breakout stop or pullback limit             |
+//| SL/TP di-swap: SL pakai InpTPatr (dekat), TP pakai InpSLatr      |
 //+------------------------------------------------------------------+
 void PlacePending(const int dir, const Snap &s)
 {
@@ -483,8 +485,8 @@ void PlacePending(const int dir, const Snap &s)
       else         price = s.close + InpPullbackATR * atr;
    }
    price = NormalizeDouble(price, _Digits);
-   double sl = NormalizeDouble((dir == 1) ? price - InpSLatr * atr : price + InpSLatr * atr, _Digits);
-   double tp = NormalizeDouble((dir == 1) ? price + InpTPatr * atr : price - InpTPatr * atr, _Digits);
+   double sl = NormalizeDouble((dir == 1) ? price - InpTPatr * atr : price + InpTPatr * atr, _Digits);  // swapped
+   double tp = NormalizeDouble((dir == 1) ? price + InpSLatr * atr : price - InpSLatr * atr, _Digits);  // swapped
 
    if(!EntryStopsOk(dir, isStop, price, sl, tp))
    {
@@ -866,7 +868,7 @@ void DrawTable()
    color cNeg = clrTomato;
    color cTxt = clrWhite;
 
-   SetRow(0,  "FX CYBER M1 SCALPER v3.2  " + _Symbol + " " + EnumToString(InpSignalTF), clrDeepSkyBlue);
+   SetRow(0,  "FX CYBER M1 SCALPER v3.21  " + _Symbol + " " + EnumToString(InpSignalTF), clrDeepSkyBlue);
    SetRow(1,  StringFormat("%-11s %s %.2f", "Balance", cur, bal), cTxt);
    SetRow(2,  StringFormat("%-11s %s %.2f  Float %.2f", "Equity", cur, eq, fl), fl >= 0 ? cTxt : cNeg);
    SetRow(3,  "--------------------------------------------", clrDimGray);
