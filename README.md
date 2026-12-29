@@ -1,1 +1,1 @@
-# mt5-ea
+Test it on a demo account before using it.
