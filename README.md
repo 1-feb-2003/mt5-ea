@@ -10,4 +10,4 @@
 
 -This EA automatically executes buy and sell trades. If you want it to run 24 hours a day, you should use an RDP however, do not simply leave it unattended you must monitor it while it is in use.
 
-<img width="1074" height="1588" alt="test" src="https://github.com/user-attachments/assets/1b134c17-a300-4410-b9d2-479b288f6bd6" />
+<img width="1280" height="821" alt="ya" src="https://github.com/user-attachments/assets/8529fef9-40b4-485f-9e3c-0fc1409b75de" />
