@@ -1,5 +1,7 @@
 -Try it out on a demo account first before using real money.
 
+-Using this does not guarantee that you will always make a profit. DYOR!!
+
 -Do not use if the market is moving very rapidly.
 
 -Trade very quickly using small lot sizes if you want to experiment, or use a cent account.
