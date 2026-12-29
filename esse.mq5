@@ -1,931 +1,1748 @@
 //+------------------------------------------------------------------+
-//|  FX_Cyber_HUD_Matrix_v13_AutoTrader.mq5                          |
-//|  Auto-trade EA from Pine indicator                              |
-//|  "FX Cyber HUD Matrix v13 - Advanced Stop Edition"              |
+//|                                            SMC_Scalper_Cent.mq5  |
+//|            SMC + EMA Flow Scalper untuk XAUUSDc / akun cent     |
+//|            Timeframe sinyal : M1 (evaluasi tiap tick)           |
+//|            Default TP 1.00 / SL 2.00 harga XAU (mode harga)     |
 //+------------------------------------------------------------------+
-#property copyright "Cyber HUD Matrix v13 -> MQL5"
-#property version   "3.21"
-#property description "FX Cyber M1 Scalper - auto trading EA from the Cyber HUD Matrix v13 logic."
-#property description "Always trades M1. Draws BUY/SELL arrows on the chart like the indicator."
-#property description "Includes an on-chart stats table (winrate, daily / monthly profit)."
+#property copyright "Freecode"
+#property version   "2.02"
+#property description "SMC + EMA Flow Scalper untuk akun cent / XAUUSDc."
+#property description "Mode flow: EMA 9/21/50 + bias struktur SMC (BOS/CHoCH),"
+#property description "sinyal dicek tiap tick, maksimal 1 entry per bar M1."
+#property description "Mode retest: BOS/CHoCH + Order Block/FVG + retest (selektif)."
+#property description "v2.01: input lot diganti nama ke InpLotSize (default 0.01) agar nilai lama 0.05 tidak terbawa."
+#property description "v2.02: TP/SL dihitung dari harga trigger (BUY=Bid, SELL=Ask) supaya tidak keseret spread HFM Cent."
 
 #include <Trade\Trade.mqh>
 
-//--- entry modes ---------------------------------------------------
-enum ENUM_CYB_ENTRY
+//+------------------------------------------------------------------+
+//| Enum mode                                                        |
+//+------------------------------------------------------------------+
+enum ENUM_SIGNAL_MODE
 {
-   CYB_BREAKOUT = 0,   // Breakout stop order
-   CYB_PULLBACK = 1,   // Pullback limit order
-   CYB_MARKET   = 2    // Market order at next bar
+   MODE_SMC_EMA_FLOW   = 0,   // SMC + EMA flow (frekuensi tinggi)
+   MODE_SMC_POI_RETEST = 1    // SMC POI retest (selektif)
 };
 
-enum ENUM_CYB_SIGNAL
+enum ENUM_DIST_UNIT
 {
-   CYB_SIGNAL_STRICT = 0,  // Strict (original HUD rules: rare signals)
-   CYB_SIGNAL_AUTO   = 1   // Auto scalp (trend + momentum: many entries)
+   DIST_PRICE = 0,            // Harga (XAU: 1.00 = 1.00 dolar/ounce)
+   DIST_PIPS  = 1             // Pips
 };
 
-//--- inputs (same meaning as the Pine inputs) ----------------------
-input group "=== 1. Algorithm tuning ==="
-input double InpImpulseMult   = 0.9;     // Impulse sensitivity (x ATR)
-input int    InpProbTrigger   = 45;      // Min continuation probability (%)
-input int    InpMaxExpiration = 10;      // Pending order expiration (bars)
+//+------------------------------------------------------------------+
+//| Input EA                                                         |
+//+------------------------------------------------------------------+
+input group "=== 1. Identitas & Lot ==="
+input long   InpMagic                  = 20261229;   // Magic number (unik per chart)
+input string InpComment                = "SMC Scalp"; // Komentar order (maks 31 karakter)
+input double InpLotSize                = 0.01;       // Lot tetap (default 0.01; 0 = auto lot dari risiko)
+input double InpRiskPercent            = 1.0;        // Risiko per trade (% balance) untuk auto lot
+input bool   InpAllowMinLotFallback    = true;       // Auto lot < min -> pakai lot min (risiko bisa > risk%)
+input double InpMaxMarginPercent       = 30.0;       // Batas margin terpakai (% free margin)
+input int    InpDeviationPoints        = 20;         // Deviation / slippage (points)
 
-input group "=== 2. Stochastic trigger ==="
-input int    InpStochK        = 8;       // %K period
-input int    InpStochD        = 3;       // %D smoothing
-input int    InpStochSmooth   = 3;       // %K slowing
+input group "=== 2. Take Profit & Stop Loss ==="
+input ENUM_DIST_UNIT InpDistanceUnit   = DIST_PRICE; // Satuan TP/SL (harga XAU atau pips)
+input double InpTPValue                = 1.00;       // Take Profit (harga XAU atau pips)
+input double InpSLValue                = 2.00;       // Stop Loss (harga XAU atau pips)
+input double InpPipSizeOverride        = 0.0;        // 1 pip manual untuk mode PIPS (0=auto)
 
-input group "=== 3. Volatility & filters ==="
-input double InpChopThreshold = 0.5;     // ATR ratio chop threshold
-input int    InpAdxLevel      = 12;      // ADX threshold
+input group "=== 3. Mode Sinyal & EMA ==="
+input ENUM_SIGNAL_MODE InpSignalMode   = MODE_SMC_EMA_FLOW; // Mode sinyal
+input int    InpEMAFast                = 9;          // EMA cepat (M1, close)
+input int    InpEMASlow                = 21;         // EMA sedang (M1, close)
+input int    InpEMATrend               = 50;         // EMA tren (M1, close)
+input bool   InpRequireSMCBias         = true;       // WAJIB searah struktur SMC terakhir (BOS/CHoCH)
+input bool   InpOneEntryPerBar         = true;       // Maksimal 1 entry per bar M1 (false = bisa re-entry)
+input bool   InpCloseOnOpposite        = true;       // Tutup posisi bila arah EMA+SMC berbalik
 
-input group "=== 4. Entry & exits ==="
-input ENUM_CYB_SIGNAL InpSignalMode = CYB_SIGNAL_AUTO; // Signal mode (Auto = auto buy/sell often)
-input bool   InpFallbackMarket = true;   // Use market order if pending order fails
-input ENUM_CYB_ENTRY InpEntryMode = CYB_BREAKOUT; // Entry mode
-input bool   InpFade          = false;   // Fade: trade against the signal
-input double InpBreakoutATR   = 0.1;     // Breakout offset (x ATR)
-input double InpPullbackATR   = 0.8;     // Pullback offset (x ATR)
-input double InpSLatr         = 3.0;     // Take profit distance (x ATR) -> dipakai untuk TP setelah swap
-input double InpTPatr         = 0.5;     // Stop loss distance (x ATR) -> dipakai untuk SL setelah swap
-input bool   InpUsePaExits    = false;   // Use PA exits (wick/stoch/pivot/chop)
+input group "=== 4. Logika SMC (mode retest & bias) ==="
+input int    InpSwingStrength          = 3;          // Kekuatan swing high/low (bar kiri & kanan)
+input int    InpStructureLookback      = 80;         // Lookback struktur pasar (bar)
+input int    InpOBLookback             = 12;         // Lookback Order Block (bar)
+input int    InpFVGLookback            = 15;         // Lookback Fair Value Gap (bar)
+input bool   InpUseOrderBlock          = true;       // Gunakan Order Block (OB) sebagai POI
+input bool   InpUseFVG                 = true;       // Gunakan Fair Value Gap (FVG) sebagai POI
+input bool   InpRequireLiquiditySweep  = false;      // Mode retest: wajib ada liquidity sweep sebelum break
+input int    InpSweepLookback          = 12;         // Lookback deteksi liquidity sweep (bar)
+input int    InpSweepPivotBars         = 5;          // Jumlah bar pivot yang disapu (sweep)
+input int    InpSetupExpiryBars        = 20;         // Mode retest: masa berlaku setup (bar M1)
+input double InpZoneTouchBufferPips    = 0.2;        // Toleransi sentuhan zona (pips)
+input double InpInvalidationBufferPips = 0.5;        // Buffer invalidasi struktur (pips)
 
-input group "=== 5. Trading ==="
-input double InpLots          = 0.01;    // Lot size
-input int    InpSlippage      = 20;      // Slippage (points)
-input ulong  InpMagic         = 202613;  // Magic number
-input bool   InpShowComment   = false;   // Show status text on chart
-input bool   InpShowTable     = true;    // Show stats table on chart
-input int    InpTableX        = 10;      // Table X position
-input int    InpTableY        = 20;      // Table Y position
+input group "=== 5. Filter & Proteksi ==="
+input int    InpMaxTradesPerDay        = 50;         // Maksimum entry per hari (waktu server)
+input int    InpCooldownBarsAfterLoss  = 1;          // Cooldown setelah loss (bar M1, 0 = off)
+input double InpMaxSpreadValue         = 0.60;       // Spread maksimum (harga XAU; HFM Cent min ~0.32, 0.60 beri ruang saat spread melebar)
+input bool   InpUseSessionFilter       = false;      // Aktifkan filter sesi (jam server)
+input int    InpSessionStartHour       = 7;          // Jam mulai sesi (0-23, server)
+input int    InpSessionEndHour         = 21;         // Jam selesai sesi (0-23; start=end berarti 24 jam)
+input bool   InpTradeMonday            = true;       // Trading hari Senin
+input bool   InpTradeTuesday           = true;       // Trading hari Selasa
+input bool   InpTradeWednesday         = true;       // Trading hari Rabu
+input bool   InpTradeThursday          = true;       // Trading hari Kamis
+input bool   InpTradeFriday            = true;       // Trading hari Jumat
 
-input group "=== 6. Chart display ==="
-input ENUM_TIMEFRAMES InpSignalTF = PERIOD_M1; // Signal timeframe (M1 scalping)
-input bool   InpShowArrows    = true;    // Draw BUY / SELL arrows on signals
-input color  InpArrowBuy      = clrDodgerBlue; // BUY arrow color
-input color  InpArrowSell     = clrRed;  // SELL arrow color
+input group "=== 6. Tampilan ==="
+input bool   InpShowPanel              = true;       // Tampilkan panel info di chart
 
-//--- globals -------------------------------------------------------
-CTrade  trade;
-
-int hATRFast   = INVALID_HANDLE;
-int hATRSlow   = INVALID_HANDLE;
-int hEMAFast   = INVALID_HANDLE;
-int hEMASlow   = INVALID_HANDLE;
-int hEMAFilter = INVALID_HANDLE;
-int hStoch     = INVALID_HANDLE;
-int hADX       = INVALID_HANDLE;
-int hRSI       = INVALID_HANDLE;
-
-datetime g_lastBarTime    = 0;
-int      g_consecImpulses = 0;
-
-int      g_pendingType   = 0;     // 1 = Buy Limit, -1 = Sell Limit, 0 = none
-ulong    g_pendingTicket = 0;
-double   g_pendingPrice  = 0.0;
-int      g_pendingBars   = 0;
-
-int      g_positionDir   = 0;     // 0 = flat, 1 = long, -1 = short
-datetime g_lastTableTime = 0;
-string   g_prefix        = "CYB_TBL_";
-string   g_arrowPrefix   = "CYB_ARR_";
-
-ulong    g_seenPos[];             // tickets already logged to Journal
-datetime g_entryDay      = 0;
-int      g_entriesToday  = 0;
-
-//--- snapshot of one closed bar ------------------------------------
-struct Snap
+//+------------------------------------------------------------------+
+//| Struct setup SMC                                                 |
+//+------------------------------------------------------------------+
+struct SMCSetup
 {
-   double open, high, low, close;
-   double atrFast, atrSlow, atrSlowMA, atrRatio;
-   bool   atrChop, consolidation, chop;
-   double candleRange, bodyRange;
-   bool   bullImpulse, bearImpulse;
-   int    consecImpulses;
-   double wickDensity;
-   bool   absorption;
-   double vwap, fastEma, slowEma, filterEma;
-   double stochK, stochD, stochKPrev, stochDPrev;
-   double diPlus, diMinus, adx, rsi;
-   int    trendDir;
-   double spreadChange;
-   bool   accelerating;
-   double highestHigh3, lowestLow3;
-   double intensity, prob;
-   bool   stochBullCross, stochBearCross;
-   bool   buyWickRej, sellWickRej, exhausted;
-   bool   pivotHigh, pivotLow;
+   bool     active;
+   int      dir;            // +1 = BUY, -1 = SELL
+   string   kind;           // "BOS" atau "CHoCH"
+   bool     obValid;
+   double   obTop;
+   double   obBottom;
+   bool     fvgValid;
+   double   fvgTop;
+   double   fvgBottom;
+   double   invalidation;   // close di balik level ini = setup batal
+   int      barsLeft;       // sisa umur setup dalam bar M1
+   bool     sweep;          // ada liquidity sweep di kaki gerakan
 };
-Snap g_snap;
 
 //+------------------------------------------------------------------+
-//| Init                                                             |
+//| Global                                                           |
 //+------------------------------------------------------------------+
-int OnInit()
+CTrade      trade;
+SMCSetup    g_buySetup;
+SMCSetup    g_sellSetup;
+MqlRates    g_rates[];
+
+double      g_point            = 0.0;
+double      g_pip              = 0.0;
+int         g_digits           = 0;
+int         g_lotDigits        = 2;
+double      g_minLot           = 0.01;
+double      g_maxLot           = 100.0;
+double      g_lotStep          = 0.01;
+double      g_minStopDist      = 0.0;
+double      g_lastEffSLDist    = 0.0;
+double      g_lastEffTPDist    = 0.0;
+
+datetime    g_lastBarTime      = 0;
+datetime    g_dayStart         = 0;
+datetime    g_cooldownUntil    = 0;
+datetime    g_lastEntryBar     = 0;
+datetime    g_lastFailedEntryBar = 0;
+int         g_tradesToday      = 0;
+int         g_trend            = 0;     // +1 bullish, -1 bearish, 0 belum tahu
+bool        g_hadPosition      = false;
+ulong       g_trackedPositionId = 0;
+string      g_lastNote         = "Menunggu sinyal SMC...";
+
+// EMA M1 (nilai dari bar yang sudah close)
+int         g_hEMAFast         = INVALID_HANDLE;
+int         g_hEMASlow         = INVALID_HANDLE;
+int         g_hEMATrend        = INVALID_HANDLE;
+double      g_emaF0            = 0.0;   // EMA fast, bar closed terakhir
+double      g_emaF1            = 0.0;   // EMA fast, satu bar sebelumnya
+double      g_emaS0            = 0.0;   // EMA slow, bar closed terakhir
+double      g_emaS1            = 0.0;   // EMA slow, satu bar sebelumnya
+double      g_emaT0            = 0.0;   // EMA trend, bar closed terakhir
+int         g_flowDir          = 0;     // arah flow EMA+SMC: +1 buy, -1 sell, 0 tunggu
+bool        g_emaReady         = false;
+
+void UpdatePanel();
+
+//+------------------------------------------------------------------+
+//| Helper umum                                                      |
+//+------------------------------------------------------------------+
+int VolumeDigits(const double step)
 {
-   trade.SetExpertMagicNumber(InpMagic);
-   trade.SetDeviationInPoints(InpSlippage);
-   trade.SetTypeFillingBySymbol(_Symbol);
-
-   hATRFast   = iATR(_Symbol, InpSignalTF, 3);
-   hATRSlow   = iATR(_Symbol, InpSignalTF, 12);
-   hEMAFast   = iMA(_Symbol, InpSignalTF, 5, 0, MODE_EMA, PRICE_CLOSE);
-   hEMASlow   = iMA(_Symbol, InpSignalTF, 15, 0, MODE_EMA, PRICE_CLOSE);
-   hEMAFilter = iMA(_Symbol, InpSignalTF, 50, 0, MODE_EMA, PRICE_CLOSE);
-   hStoch     = iStochastic(_Symbol, InpSignalTF, InpStochK, InpStochD, InpStochSmooth, MODE_SMA, STO_LOWHIGH);
-   hADX       = iADX(_Symbol, InpSignalTF, 10);
-   hRSI       = iRSI(_Symbol, InpSignalTF, 5, PRICE_CLOSE);
-
-   if(hATRFast == INVALID_HANDLE || hATRSlow == INVALID_HANDLE ||
-      hEMAFast == INVALID_HANDLE || hEMASlow == INVALID_HANDLE ||
-      hEMAFilter == INVALID_HANDLE || hStoch == INVALID_HANDLE ||
-      hADX == INVALID_HANDLE || hRSI == INVALID_HANDLE)
+   int d = 0;
+   double s = step;
+   while(s < 1.0 - 1e-12 && d < 8)
    {
-      Print("Nepodarilo se vytvorit handle indikatoru.");
-      return INIT_FAILED;
+      s *= 10.0;
+      d++;
    }
-
-   if(_Period != InpSignalTF)
-      Print("Info: signals always use ", EnumToString(InpSignalTF),
-            ". Open a ", EnumToString(InpSignalTF), " chart for the same candle view.");
-
-   FindPending();
-
-   PrintFormat("FX Cyber M1 Scalper v3.21 start | %s %s | lot=%s | SL=%.1f ATR (InpTPatr) TP=%.1f ATR (InpSLatr) | signal=%s | arrows=%s",
-               _Symbol, EnumToString(InpSignalTF), DoubleToString(InpLots, 2),
-               InpTPatr, InpSLatr, EnumToString(InpSignalMode),
-               (InpShowArrows ? "ON" : "OFF"));
-   return INIT_SUCCEEDED;
+   return d;
 }
 
-//+------------------------------------------------------------------+
-//| Deinit                                                           |
-//+------------------------------------------------------------------+
-void OnDeinit(const int reason)
+double FloorLot(double lot)
 {
-   if(hATRFast   != INVALID_HANDLE) IndicatorRelease(hATRFast);
-   if(hATRSlow   != INVALID_HANDLE) IndicatorRelease(hATRSlow);
-   if(hEMAFast   != INVALID_HANDLE) IndicatorRelease(hEMAFast);
-   if(hEMASlow   != INVALID_HANDLE) IndicatorRelease(hEMASlow);
-   if(hEMAFilter != INVALID_HANDLE) IndicatorRelease(hEMAFilter);
-   if(hStoch     != INVALID_HANDLE) IndicatorRelease(hStoch);
-   if(hADX       != INVALID_HANDLE) IndicatorRelease(hADX);
-   if(hRSI       != INVALID_HANDLE) IndicatorRelease(hRSI);
-   Comment("");
-   RemoveTable();
-   ObjectsDeleteAll(0, g_arrowPrefix);
+   if(g_lotStep <= 0.0)
+      return lot;
+   lot = MathFloor(lot / g_lotStep + 1e-9) * g_lotStep;
+   return NormalizeDouble(lot, g_lotDigits);
 }
 
-//+------------------------------------------------------------------+
-//| Helpers                                                          |
-//+------------------------------------------------------------------+
-bool GetBuf(const int handle, const int buffer, const int shift, double &value)
+string DirLabel(const int dir)
 {
-   double a[1];
-   if(CopyBuffer(handle, buffer, shift, 1, a) < 1) return false;
-   value = a[0];
-   return true;
+   return (dir > 0 ? "BUY" : "SELL");
 }
 
-double Range10(const double &hi[], const double &lo[], const int shift)
+// Konversi nilai input TP/SL ke jarak harga.
+double TPInputDistance()
 {
-   double hh = hi[shift];
-   double ll = lo[shift];
-   for(int i = shift; i < shift + 10; i++)
+   return (InpDistanceUnit == DIST_PRICE ? InpTPValue : InpTPValue * g_pip);
+}
+
+double SLInputDistance()
+{
+   return (InpDistanceUnit == DIST_PRICE ? InpSLValue : InpSLValue * g_pip);
+}
+
+// Ubah jarak harga menjadi teks sesuai satuan input.
+string DistanceText(const double priceDist)
+{
+   if(InpDistanceUnit == DIST_PRICE)
+      return DoubleToString(priceDist, g_digits) + " harga";
+   return DoubleToString(g_pip > 0.0 ? priceDist / g_pip : 0.0, 1) + " pips";
+}
+
+// Nilai spread dalam satuan yang dipilih (harga XAU atau pips).
+double SpreadInUnit(const double priceSpread)
+{
+   if(InpDistanceUnit == DIST_PRICE)
+      return priceSpread;
+   return (g_pip > 0.0 ? priceSpread / g_pip : 0.0);
+}
+
+string UnitLabel()
+{
+   return (InpDistanceUnit == DIST_PRICE ? "harga" : "pips");
+}
+
+// Teks untuk nilai yang sudah dalam satuan input (misal spread).
+string UnitValueText(const double value)
+{
+   if(InpDistanceUnit == DIST_PRICE)
+      return DoubleToString(value, g_digits) + " harga";
+   return DoubleToString(value, 1) + " pips";
+}
+
+void ResetSetup(SMCSetup &s)
+{
+   s.active       = false;
+   s.dir          = 0;
+   s.kind         = "";
+   s.obValid      = false;
+   s.obTop        = 0.0;
+   s.obBottom     = 0.0;
+   s.fvgValid     = false;
+   s.fvgTop       = 0.0;
+   s.fvgBottom    = 0.0;
+   s.invalidation = 0.0;
+   s.barsLeft     = 0;
+   s.sweep        = false;
+}
+
+string PoiLabel(const SMCSetup &s)
+{
+   string poi = "";
+   if(s.obValid)
+      poi = "OB";
+   if(s.fvgValid)
+      poi += (poi == "" ? "FVG" : "+FVG");
+   if(poi == "")
+      poi = "-";
+   return poi;
+}
+
+string SetupZoneText(const SMCSetup &s)
+{
+   double lo = DBL_MAX;
+   double hi = -DBL_MAX;
+   if(s.obValid)
    {
-      if(hi[i] > hh) hh = hi[i];
-      if(lo[i] < ll) ll = lo[i];
+      lo = MathMin(lo, s.obBottom);
+      hi = MathMax(hi, s.obTop);
    }
-   return hh - ll;
-}
-
-// Session VWAP (reset every day), close * tick_volume / tick_volume
-double SessionVWAP(bool &ok)
-{
-   ok = false;
-   MqlRates r[];
-   ArraySetAsSeries(r, true);
-   int n = CopyRates(_Symbol, InpSignalTF, 0, 1000, r);
-   if(n < 1) return 0.0;
-
-   MqlDateTime dt;
-   TimeToStruct(r[0].time, dt);
-   dt.hour = 0;
-   dt.min  = 0;
-   dt.sec  = 0;
-   datetime dayStart = StructToTime(dt);
-
-   double pv = 0.0, vol = 0.0;
-   for(int i = 0; i < n; i++)
+   if(s.fvgValid)
    {
-      if(r[i].time < dayStart) break;
-      pv  += r[i].close * (double)r[i].tick_volume;
-      vol += (double)r[i].tick_volume;
+      lo = MathMin(lo, s.fvgBottom);
+      hi = MathMax(hi, s.fvgTop);
    }
-   if(vol <= 0.0) return 0.0;
-   ok = true;
-   return pv / vol;
+   if(lo == DBL_MAX || hi == -DBL_MAX)
+      return "-";
+   return DoubleToString(lo, g_digits) + " - " + DoubleToString(hi, g_digits);
 }
 
-int GetPositionDir()
+//+------------------------------------------------------------------+
+//| Posisi & riwayat                                                 |
+//+------------------------------------------------------------------+
+bool FindOpenPosition(ulong &ticket, int &dir)
 {
+   ticket = 0;
+   dir    = 0;
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
-      ulong tk = PositionGetTicket(i);
-      if(tk == 0) continue;
-      if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
-      if((ulong)PositionGetInteger(POSITION_MAGIC) != InpMagic) continue;
-      long type = PositionGetInteger(POSITION_TYPE);
-      return (type == POSITION_TYPE_BUY) ? 1 : -1;
-   }
-   return 0;
-}
-
-void CloseAllPositions()
-{
-   for(int i = PositionsTotal() - 1; i >= 0; i--)
-   {
-      ulong tk = PositionGetTicket(i);
-      if(tk == 0) continue;
-      if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
-      if((ulong)PositionGetInteger(POSITION_MAGIC) != InpMagic) continue;
-      trade.PositionClose(tk);
-   }
-}
-
-// Limit / stop order checks: order price on the right side of the market
-// and stop loss / take profit at least the stop level away.
-bool EntryStopsOk(const int dir, const bool isStop, const double price, const double sl, const double tp)
-{
-   double pt = _Point;
-   long stops = SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL);
-   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
-   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
-   double d   = stops * pt;
-   if(dir == 1)
-   {
-      if(isStop) { if(price < ask + d) return false; }   // Buy Stop must be above the market
-      else       { if(price > ask - d) return false; }   // Buy Limit must be below the market
-      if(price - sl < d)  return false;
-      if(tp - price < d)  return false;
-   }
-   else
-   {
-      if(isStop) { if(price > bid - d) return false; }   // Sell Stop must be below the market
-      else       { if(price < bid + d) return false; }   // Sell Limit must be above the market
-      if(sl - price < d)  return false;
-      if(price - tp < d)  return false;
-   }
-   return true;
-}
-
-// Resume tracking of a pending order after EA restart / recompile
-bool FindPending()
-{
-   for(int i = OrdersTotal() - 1; i >= 0; i--)
-   {
-      ulong tk = OrderGetTicket(i);
-      if(tk == 0) continue;
-      if(OrderGetString(ORDER_SYMBOL) != _Symbol) continue;
-      if((ulong)OrderGetInteger(ORDER_MAGIC) != InpMagic) continue;
-      long type = OrderGetInteger(ORDER_TYPE);
-      if(type == ORDER_TYPE_BUY_STOP || type == ORDER_TYPE_BUY_LIMIT)       g_pendingType = 1;
-      else if(type == ORDER_TYPE_SELL_STOP || type == ORDER_TYPE_SELL_LIMIT) g_pendingType = -1;
-      else continue;
-      g_pendingTicket = tk;
-      g_pendingPrice  = OrderGetDouble(ORDER_PRICE_OPEN);
-      g_pendingBars   = 0;
-      Print("Pending order found after restart | ticket=", IntegerToString((long)tk),
-            " price=", DoubleToString(g_pendingPrice, _Digits));
+      ulong t = PositionGetTicket(i);
+      if(t == 0)
+         continue;
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol)
+         continue;
+      if((long)PositionGetInteger(POSITION_MAGIC) != InpMagic)
+         continue;
+      ticket = t;
+      dir    = ((ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY ? 1 : -1);
       return true;
    }
    return false;
 }
 
-//+------------------------------------------------------------------+
-//| Calculate snapshot of the last closed bar                        |
-//+------------------------------------------------------------------+
-bool CalcSnap(Snap &s)
+int CountOpenPositions()
 {
-   double hi[], lo[], cl[], op[];
-   ArraySetAsSeries(hi, true);
-   ArraySetAsSeries(lo, true);
-   ArraySetAsSeries(cl, true);
-   ArraySetAsSeries(op, true);
-   if(CopyHigh(_Symbol, InpSignalTF, 0, 80, hi)  < 60) return false;
-   if(CopyLow(_Symbol, InpSignalTF, 0, 80, lo)   < 60) return false;
-   if(CopyClose(_Symbol, InpSignalTF, 0, 80, cl) < 10) return false;
-   if(CopyOpen(_Symbol, InpSignalTF, 0, 80, op)  < 10) return false;
-
-   s.high  = hi[1];
-   s.low   = lo[1];
-   s.close = cl[1];
-   s.open  = op[1];
-
-   // ---- volatility ----
-   if(!GetBuf(hATRFast, 0, 1, s.atrFast)) return false;
-   if(!GetBuf(hATRSlow, 0, 1, s.atrSlow)) return false;
-   if(s.atrSlow <= 0.0) return false;
-
-   double atrArr[];
-   if(CopyBuffer(hATRSlow, 0, 1, 100, atrArr) < 100) return false;
-   double sum = 0.0;
-   for(int i = 0; i < 100; i++) sum += atrArr[i];
-   s.atrSlowMA = sum / 100.0;
-   s.atrRatio  = s.atrFast / s.atrSlow;
-   s.atrChop   = (s.atrRatio < InpChopThreshold) || (s.atrSlow < s.atrSlowMA * 0.4);
-
-   double range10 = Range10(hi, lo, 1);
-   double rsum = 0.0;
-   for(int k = 1; k <= 50; k++) rsum += Range10(hi, lo, k);
-   double range10MA = rsum / 50.0;
-   s.consolidation  = (range10 < range10MA * 0.70);
-   s.chop           = s.atrChop || s.consolidation;
-
-   // ---- candle / impulse ----
-   s.candleRange = s.high - s.low;
-   s.bodyRange   = MathAbs(s.close - s.open);
-   s.bullImpulse = (s.close > s.open) && (s.candleRange > InpImpulseMult * s.atrSlow) && !s.chop;
-   s.bearImpulse = (s.close < s.open) && (s.candleRange > InpImpulseMult * s.atrSlow) && !s.chop;
-
-   if(s.bullImpulse || s.bearImpulse) g_consecImpulses++;
-   else                               g_consecImpulses = 0;
-   s.consecImpulses = g_consecImpulses;
-
-   double tw = 0.0, tr = 0.0;
-   for(int k = 1; k <= 4; k++)
+   int count = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
-      double twick = (hi[k] - MathMax(op[k], cl[k])) + (MathMin(op[k], cl[k]) - lo[k]);
-      if(twick < 0.0) twick = 0.0;
-      tw += twick;
-      tr += (hi[k] - lo[k]);
+      ulong t = PositionGetTicket(i);
+      if(t == 0)
+         continue;
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol)
+         continue;
+      if((long)PositionGetInteger(POSITION_MAGIC) != InpMagic)
+         continue;
+      count++;
    }
-   s.wickDensity = (tr > 0.0) ? (tw / tr) * 100.0 : 0.0;
-   s.absorption  = (s.wickDensity > 55.0) && !s.chop;
+   return count;
+}
 
-   // ---- trend ----
-   if(!GetBuf(hEMAFast,   0, 1, s.fastEma))   return false;
-   if(!GetBuf(hEMASlow,   0, 1, s.slowEma))   return false;
-   if(!GetBuf(hEMAFilter, 0, 1, s.filterEma)) return false;
-   s.trendDir = (s.fastEma > s.slowEma) ? 1 : -1;
+datetime StartOfDay(const datetime t)
+{
+   MqlDateTime dt;
+   TimeToStruct(t, dt);
+   dt.hour = 0;
+   dt.min  = 0;
+   dt.sec  = 0;
+   return StructToTime(dt);
+}
 
-   double f2 = 0.0, s2 = 0.0;
-   GetBuf(hEMAFast, 0, 2, f2);
-   GetBuf(hEMASlow, 0, 2, s2);
-   s.spreadChange = (s.fastEma - s.slowEma) - (f2 - s2);
-   s.accelerating = (s.trendDir == 1 && s.spreadChange > 0) || (s.trendDir == -1 && s.spreadChange < 0);
-
-   bool vok = false;
-   s.vwap = SessionVWAP(vok);
-   if(!vok) s.vwap = s.close;
-
-   // ---- oscillators ----
-   if(!GetBuf(hStoch, 0, 1, s.stochK))    return false;
-   if(!GetBuf(hStoch, 0, 2, s.stochKPrev)) return false;
-   if(!GetBuf(hStoch, 1, 1, s.stochD))    return false;
-   if(!GetBuf(hStoch, 1, 2, s.stochDPrev)) return false;
-   if(!GetBuf(hADX, 1, 1, s.diPlus))      return false;
-   if(!GetBuf(hADX, 2, 1, s.diMinus))     return false;
-   if(!GetBuf(hADX, 0, 1, s.adx))         return false;
-   if(!GetBuf(hRSI, 0, 1, s.rsi))         return false;
-
-   s.stochBullCross = (s.stochK > s.stochD) && (s.stochKPrev <= s.stochDPrev);
-   s.stochBearCross = (s.stochK < s.stochD) && (s.stochKPrev >= s.stochDPrev);
-
-   s.highestHigh3 = MathMax(hi[1], MathMax(hi[2], hi[3]));
-   s.lowestLow3   = MathMin(lo[1], MathMin(lo[2], lo[3]));
-
-   // ---- PA wick rejection ----
-   s.buyWickRej  = ((s.high - MathMax(s.open, s.close)) > s.bodyRange * 1.4) && (s.stochK > 78 || s.rsi > 68);
-   s.sellWickRej = ((MathMin(s.open, s.close) - s.low) > s.bodyRange * 1.4) && (s.stochK < 22 || s.rsi < 32);
-
-   // ---- intensity score 0..100 ----
-   int points = 0;
-   if(!s.chop)
+int CountEntriesToday(const datetime dayStart)
+{
+   int count = 0;
+   if(!HistorySelect(dayStart, TimeCurrent() + 60))
+      return 0;
+   int total = HistoryDealsTotal();
+   for(int i = 0; i < total; i++)
    {
-      if((s.fastEma > s.slowEma && s.close > s.vwap) || (s.fastEma < s.slowEma && s.close < s.vwap)) points += 30;
-      if((s.close > s.filterEma && s.trendDir == 1) || (s.close < s.filterEma && s.trendDir == -1)) points += 20;
-      bool diOk = (s.diPlus > s.diMinus && s.trendDir == 1) ||
-                  (s.close < s.filterEma ? (s.diMinus > s.diPlus) : (s.diMinus > s.diPlus && s.trendDir == -1));
-      if(diOk) points += 20;
-      if(s.adx > InpAdxLevel) points += 15;
-      if(s.accelerating)      points += 15;
-      s.intensity = (double)points;
+      ulong ticket = HistoryDealGetTicket(i);
+      if(ticket == 0)
+         continue;
+      if(HistoryDealGetString(ticket, DEAL_SYMBOL) != _Symbol)
+         continue;
+      if((long)HistoryDealGetInteger(ticket, DEAL_MAGIC) != InpMagic)
+         continue;
+      if((ENUM_DEAL_ENTRY)HistoryDealGetInteger(ticket, DEAL_ENTRY) == DEAL_ENTRY_IN)
+         count++;
+   }
+   return count;
+}
+
+void UpdateTradesToday()
+{
+   datetime ds = StartOfDay(TimeCurrent());
+   if(ds != g_dayStart)
+   {
+      g_dayStart    = ds;
+      g_tradesToday = CountEntriesToday(ds);
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Filter sesi, hari, spread, cooldown                              |
+//+------------------------------------------------------------------+
+bool IsSessionAllowed()
+{
+   MqlDateTime dt;
+   TimeToStruct(TimeCurrent(), dt);
+
+   if(dt.day_of_week == 0 || dt.day_of_week == 6)
+      return false;
+   if(dt.day_of_week == 1 && !InpTradeMonday)
+      return false;
+   if(dt.day_of_week == 2 && !InpTradeTuesday)
+      return false;
+   if(dt.day_of_week == 3 && !InpTradeWednesday)
+      return false;
+   if(dt.day_of_week == 4 && !InpTradeThursday)
+      return false;
+   if(dt.day_of_week == 5 && !InpTradeFriday)
+      return false;
+
+   if(!InpUseSessionFilter)
+      return true;
+   if(InpSessionStartHour == InpSessionEndHour)
+      return true;
+
+   int h = dt.hour;
+   if(InpSessionStartHour < InpSessionEndHour)
+      return (h >= InpSessionStartHour && h < InpSessionEndHour);
+   return (h >= InpSessionStartHour || h < InpSessionEndHour);
+}
+
+bool IsSpreadOk(double &spreadValue)
+{
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   spreadValue = SpreadInUnit(ask - bid);
+   return (ask > 0.0 && bid > 0.0 && spreadValue <= InpMaxSpreadValue + 1e-9);
+}
+
+//+------------------------------------------------------------------+
+//| Lacak posisi yang baru ditutup untuk cooldown setelah loss       |
+//+------------------------------------------------------------------+
+void TrackOpenPosition()
+{
+   ulong ticket = 0;
+   int   dir    = 0;
+   bool  isOpen = FindOpenPosition(ticket, dir);
+
+   if(isOpen)
+   {
+      if(!g_hadPosition)
+      {
+         g_hadPosition       = true;
+         g_trackedPositionId = (ulong)PositionGetInteger(POSITION_IDENTIFIER);
+      }
+      return;
+   }
+
+   if(!g_hadPosition)
+      return;
+
+   g_hadPosition = false;
+
+   double net = 0.0;
+   if(g_trackedPositionId != 0 && HistorySelectByPosition((long)g_trackedPositionId))
+   {
+      int total = HistoryDealsTotal();
+      for(int i = 0; i < total; i++)
+      {
+         ulong deal = HistoryDealGetTicket(i);
+         if(deal == 0)
+            continue;
+         ENUM_DEAL_ENTRY entry = (ENUM_DEAL_ENTRY)HistoryDealGetInteger(deal, DEAL_ENTRY);
+         if(entry == DEAL_ENTRY_OUT || entry == DEAL_ENTRY_OUT_BY || entry == DEAL_ENTRY_INOUT)
+            net += HistoryDealGetDouble(deal, DEAL_PROFIT)
+                 + HistoryDealGetDouble(deal, DEAL_SWAP)
+                 + HistoryDealGetDouble(deal, DEAL_COMMISSION);
+      }
+   }
+
+   PrintFormat("Posisi #%s ditutup. Net P/L = %.2f %s",
+               IntegerToString((long)g_trackedPositionId), net, AccountInfoString(ACCOUNT_CURRENCY));
+   g_lastNote = StringFormat("Posisi ditutup. Net P/L %.2f %s", net, AccountInfoString(ACCOUNT_CURRENCY));
+
+   if(net < 0.0 && InpCooldownBarsAfterLoss > 0)
+   {
+      g_cooldownUntil = (datetime)((long)TimeCurrent() + (long)InpCooldownBarsAfterLoss * 60);
+      PrintFormat("Cooldown aktif sampai %s (waktu server).",
+                  TimeToString(g_cooldownUntil, TIME_DATE | TIME_MINUTES));
+   }
+   g_trackedPositionId = 0;
+}
+
+//+------------------------------------------------------------------+
+//| Data bar M1 tertutup (index 0 = bar tertutup terbaru)            |
+//+------------------------------------------------------------------+
+int CopyClosedRates(MqlRates &rates[], const int count)
+{
+   ArraySetAsSeries(rates, true);
+   int copied = CopyRates(_Symbol, PERIOD_M1, 1, count, rates);
+   if(copied > 0)
+      ArrayResize(rates, copied);
+   return copied;
+}
+
+//+------------------------------------------------------------------+
+//| Swing high / low (fractal)                                       |
+//+------------------------------------------------------------------+
+bool IsSwingHigh(const MqlRates &r[], const int idx, const int strength)
+{
+   int n = ArraySize(r);
+   if(idx - strength < 0 || idx + strength >= n)
+      return false;
+   for(int k = 1; k <= strength; k++)
+   {
+      if(r[idx].high < r[idx - k].high)
+         return false;
+      if(r[idx].high <= r[idx + k].high)
+         return false;
+   }
+   return true;
+}
+
+bool IsSwingLow(const MqlRates &r[], const int idx, const int strength)
+{
+   int n = ArraySize(r);
+   if(idx - strength < 0 || idx + strength >= n)
+      return false;
+   for(int k = 1; k <= strength; k++)
+   {
+      if(r[idx].low > r[idx - k].low)
+         return false;
+      if(r[idx].low >= r[idx + k].low)
+         return false;
+   }
+   return true;
+}
+
+bool FindRecentSwingHigh(const MqlRates &r[], const int strength, const int maxIdx,
+                         double &price, int &idx)
+{
+   int n    = ArraySize(r);
+   int last = MathMin(maxIdx, n - strength - 1);
+   for(int i = strength; i <= last; i++)
+   {
+      if(IsSwingHigh(r, i, strength))
+      {
+         price = r[i].high;
+         idx   = i;
+         return true;
+      }
+   }
+   return false;
+}
+
+bool FindRecentSwingLow(const MqlRates &r[], const int strength, const int maxIdx,
+                        double &price, int &idx)
+{
+   int n    = ArraySize(r);
+   int last = MathMin(maxIdx, n - strength - 1);
+   for(int i = strength; i <= last; i++)
+   {
+      if(IsSwingLow(r, i, strength))
+      {
+         price = r[i].low;
+         idx   = i;
+         return true;
+      }
+   }
+   return false;
+}
+
+//+------------------------------------------------------------------+
+//| Liquidity sweep: wick menembus pivot lalu close kembali          |
+//+------------------------------------------------------------------+
+bool HasBullishSweep(const MqlRates &r[], const int lookback, const int pivot)
+{
+   int n = ArraySize(r);
+   for(int i = 0; i <= lookback && i + pivot < n; i++)
+   {
+      double priorLow = DBL_MAX;
+      for(int k = 1; k <= pivot; k++)
+         priorLow = MathMin(priorLow, r[i + k].low);
+      if(r[i].low < priorLow - g_point * 0.5 && r[i].close > priorLow)
+         return true;
+   }
+   return false;
+}
+
+bool HasBearishSweep(const MqlRates &r[], const int lookback, const int pivot)
+{
+   int n = ArraySize(r);
+   for(int i = 0; i <= lookback && i + pivot < n; i++)
+   {
+      double priorHigh = -DBL_MAX;
+      for(int k = 1; k <= pivot; k++)
+         priorHigh = MathMax(priorHigh, r[i + k].high);
+      if(r[i].high > priorHigh + g_point * 0.5 && r[i].close < priorHigh)
+         return true;
+   }
+   return false;
+}
+
+//+------------------------------------------------------------------+
+//| Order Block: candle berlawanan terakhir sebelum break            |
+//+------------------------------------------------------------------+
+bool FindBullishOB(const MqlRates &r[], const int lookback, double &top, double &bottom)
+{
+   int n     = ArraySize(r);
+   int limit = MathMin(lookback, n - 2);
+   for(int i = 1; i <= limit; i++)
+   {
+      if(r[i].close < r[i].open)
+      {
+         top    = r[i].high;
+         bottom = r[i].low;
+         return true;
+      }
+   }
+   return false;
+}
+
+bool FindBearishOB(const MqlRates &r[], const int lookback, double &top, double &bottom)
+{
+   int n     = ArraySize(r);
+   int limit = MathMin(lookback, n - 2);
+   for(int i = 1; i <= limit; i++)
+   {
+      if(r[i].close > r[i].open)
+      {
+         top    = r[i].high;
+         bottom = r[i].low;
+         return true;
+      }
+   }
+   return false;
+}
+
+//+------------------------------------------------------------------+
+//| Fair Value Gap (3 candle imbalance)                              |
+//+------------------------------------------------------------------+
+bool FindBullishFVG(const MqlRates &r[], const int lookback, double &top, double &bottom)
+{
+   int n     = ArraySize(r);
+   int limit = MathMin(lookback, n - 3);
+   for(int i = 0; i <= limit; i++)
+   {
+      // candle terbaru i, candle tertua i+2
+      if(r[i].low > r[i + 2].high)
+      {
+         bottom = r[i + 2].high;
+         top    = r[i].low;
+         return true;
+      }
+   }
+   return false;
+}
+
+bool FindBearishFVG(const MqlRates &r[], const int lookback, double &top, double &bottom)
+{
+   int n     = ArraySize(r);
+   int limit = MathMin(lookback, n - 3);
+   for(int i = 0; i <= limit; i++)
+   {
+      if(r[i].high < r[i + 2].low)
+      {
+         bottom = r[i].high;
+         top    = r[i + 2].low;
+         return true;
+      }
+   }
+   return false;
+}
+
+//+------------------------------------------------------------------+
+//| Hitung lot: auto risk (account currency) / lot tetap + cek margin|
+//+------------------------------------------------------------------+
+double CalcLot(const int dir, const double entryPrice, const double slDistance,
+               double &riskMoney, string &err)
+{
+   riskMoney = 0.0;
+   err       = "";
+
+   double tickSize  = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   double tickValue = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
+   if(tickSize <= 0.0 || tickValue <= 0.0)
+   {
+      err = "Tick size/value simbol tidak valid";
+      return 0.0;
+   }
+
+   double lossPerLot = slDistance / tickSize * tickValue;
+   if(lossPerLot <= 0.0)
+   {
+      err = "Loss per lot tidak valid";
+      return 0.0;
+   }
+
+   double lot = 0.0;
+   if(InpLotSize > 0.0)
+   {
+      lot = InpLotSize;
    }
    else
-      s.intensity = 25.0;
-
-   // ---- continuation probability ----
-   if(!s.chop)
    {
-      double base = 45.0 + s.adx;
-      if(s.trendDir == 1 && s.rsi < 88)  base += 10.0;
-      if(s.trendDir == -1 && s.rsi > 12) base += 10.0;
-      s.prob = MathMax(30.0, MathMin(95.0, base));
+      double riskBudget = AccountInfoDouble(ACCOUNT_BALANCE) * InpRiskPercent / 100.0;
+      if(riskBudget <= 0.0)
+      {
+         err = "Balance/risk budget tidak cukup";
+         return 0.0;
+      }
+      lot = riskBudget / lossPerLot;
    }
+
+   lot = FloorLot(lot);
+   if(lot > g_maxLot)
+      lot = FloorLot(g_maxLot);
+   if(lot < g_minLot - 1e-9)
+   {
+      if(InpAllowMinLotFallback && InpLotSize <= 0.0)
+      {
+         // Risiko aktual bisa melebihi InpRiskPercent; akan dicatat saat entry.
+         lot = g_minLot;
+      }
+      else
+      {
+         err = StringFormat("Lot hasil hitungan (%.4f) di bawah lot minimum %.2f",
+                            lot, g_minLot);
+         return 0.0;
+      }
+   }
+
+   double freeMargin = AccountInfoDouble(ACCOUNT_MARGIN_FREE);
+   double marginCap  = freeMargin * InpMaxMarginPercent / 100.0;
+   if(freeMargin <= 0.0 || marginCap <= 0.0)
+   {
+      err = "Free margin tidak cukup";
+      return 0.0;
+   }
+
+   double margin = 0.0;
+   int guard = 0;
+   while(lot >= g_minLot - 1e-9 && guard < 2000)
+   {
+      if(!OrderCalcMargin((dir > 0 ? ORDER_TYPE_BUY : ORDER_TYPE_SELL),
+                          _Symbol, lot, entryPrice, margin))
+      {
+         err = StringFormat("OrderCalcMargin gagal (error %d)", GetLastError());
+         return 0.0;
+      }
+      if(margin <= marginCap)
+         break;
+      lot = FloorLot(lot - g_lotStep);
+      guard++;
+   }
+
+   if(lot < g_minLot - 1e-9)
+   {
+      err = StringFormat("Margin cap %.0f%% free margin tidak cukup untuk lot minimum",
+                         InpMaxMarginPercent);
+      return 0.0;
+   }
+
+   riskMoney = lot * lossPerLot;
+   return NormalizeDouble(lot, g_lotDigits);
+}
+
+//+------------------------------------------------------------------+
+//| Buka posisi market dengan SL/TP tetap                            |
+//+------------------------------------------------------------------+
+bool OpenTrade(const int dir, const string reason)
+{
+   if(dir != 1 && dir != -1)
+      return false;
+
+   if(CountOpenPositions() > 0)
+   {
+      g_lastNote = "Masih ada posisi terbuka; entry baru dilewati.";
+      return false;
+   }
+   if(g_tradesToday >= InpMaxTradesPerDay)
+   {
+      g_lastNote = StringFormat("Batas entry harian tercapai (%d).", InpMaxTradesPerDay);
+      return false;
+   }
+   if(TimeCurrent() < g_cooldownUntil)
+   {
+      g_lastNote = StringFormat("Cooldown setelah loss sampai %s.",
+                                TimeToString(g_cooldownUntil, TIME_MINUTES));
+      return false;
+   }
+   if(!IsSessionAllowed())
+   {
+      g_lastNote = "Di luar sesi/hari trading yang diizinkan.";
+      return false;
+   }
+
+   double spreadValue = 0.0;
+   if(!IsSpreadOk(spreadValue))
+   {
+      g_lastNote = StringFormat("Entry dilewati: spread %s > maks %s.",
+                                UnitValueText(spreadValue), UnitValueText(InpMaxSpreadValue));
+      return false;
+   }
+
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   if(ask <= 0.0 || bid <= 0.0)
+   {
+      g_lastNote = "Harga Ask/Bid tidak tersedia.";
+      return false;
+   }
+
+   double entry  = (dir > 0 ? ask : bid);
+   double spread = MathMax(0.0, ask - bid);
+
+   // HFM Cent (dan MT5 pada umumnya) mengeksekusi SL/TP pada harga penutupan posisi:
+   //   BUY  ditutup di BID (sama dengan harga chart)
+   //   SELL ditutup di ASK (harga chart + spread)
+   // Karena itu level SL/TP dihitung dari harga sisi penutupan tersebut, bukan dari
+   // harga entry order. Tujuannya agar TP/SL tepat sejauh input dari harga yang
+   // benar-benar memicu penutupan, sehingga tidak terasa "keseret" spread.
+   double closeSide = (dir > 0 ? bid : ask);
+
+   double reqTPDist = TPInputDistance();
+   double reqSLDist = SLInputDistance();
+
+   // Jarak minimum broker diukur dari harga sisi penutupan + 1 point.
+   // TP diberi tambahan spread agar tetap di sisi profit dan lolos cek stop level
+   // broker (BUY: TP harus di atas Ask; SELL: TP harus di bawah Bid).
+   double minSLDist = g_minStopDist + g_point;
+   double minTPDist = spread + g_minStopDist + g_point;
+   double effSLDist = MathMax(reqSLDist, minSLDist);
+   double effTPDist = MathMax(reqTPDist, minTPDist);
+   bool   adjusted  = (effSLDist > reqSLDist + 1e-9 || effTPDist > reqTPDist + 1e-9);
+
+   double sl = NormalizeDouble(dir > 0 ? closeSide - effSLDist : closeSide + effSLDist, g_digits);
+   double tp = NormalizeDouble(dir > 0 ? closeSide + effTPDist : closeSide - effTPDist, g_digits);
+   effSLDist = MathAbs(closeSide - sl);
+   effTPDist = MathAbs(tp - closeSide);
+
+   if(effSLDist <= 0.0 || effTPDist <= 0.0)
+   {
+      g_lastNote = "Jarak SL/TP tidak valid.";
+      return false;
+   }
+
+   // Kerugian riil dari harga entry order ke SL ikut menghitung spread
+   // (BUY entry di Ask, SELL entry di Bid), supaya auto lot tetap sesuai risiko.
+   double riskDist = effSLDist + spread;
+
+   double riskMoney = 0.0;
+   string err = "";
+   double lot = CalcLot(dir, entry, riskDist, riskMoney, err);
+   if(lot <= 0.0)
+   {
+      g_lastNote = "Entry gagal: " + err;
+      PrintFormat("Entry %s dibatalkan: %s", DirLabel(dir), err);
+      return false;
+   }
+
+   // Pengaman: pastikan lot yang dikirim benar-benar lot tetap yang diminta.
+   if(InpLotSize > 0.0)
+   {
+      double wantLot = NormalizeDouble(FloorLot(InpLotSize), g_lotDigits);
+      if(MathAbs(lot - wantLot) > 1e-9)
+      {
+         g_lastNote = StringFormat("Entry dibatalkan: lot %.2f != lot tetap %.2f.",
+                                   lot, wantLot);
+         PrintFormat("Entry %s dibatalkan: lot %.4f tidak sama dengan InpLotSize %.4f.",
+                     DirLabel(dir), lot, InpLotSize);
+         return false;
+      }
+   }
+
+   string cmt = InpComment + " " + (dir > 0 ? "B" : "S");
+   if(StringLen(cmt) > 31)
+      cmt = StringSubstr(cmt, 0, 31);
+
+   bool ok = false;
+   if(dir > 0)
+      ok = trade.Buy(lot, _Symbol, 0.0, sl, tp, cmt);
    else
-      s.prob = 30.0;
+      ok = trade.Sell(lot, _Symbol, 0.0, sl, tp, cmt);
 
-   // ---- exhaustion ----
-   s.exhausted = false;
-   if(s.intensity > 70.0)
+   if(!ok)
    {
-      if((s.trendDir == 1  && (s.spreadChange < 0 || s.buyWickRej)) ||
-         (s.trendDir == -1 && (s.spreadChange > 0 || s.sellWickRej)))
-         s.exhausted = true;
+      g_lastNote = StringFormat("Order gagal: retcode=%u %s",
+                                trade.ResultRetcode(), trade.ResultRetcodeDescription());
+      PrintFormat("ORDER %s GAGAL: retcode=%u (%s)",
+                  DirLabel(dir), trade.ResultRetcode(), trade.ResultRetcodeDescription());
+      return false;
    }
 
-   // ---- pivots (left 2 / right 2), confirmed at shift 2 ----
-   s.pivotHigh = (hi[2] > hi[0] && hi[2] > hi[1] && hi[2] > hi[3] && hi[2] > hi[4]);
-   s.pivotLow  = (lo[2] < lo[0] && lo[2] < lo[1] && lo[2] < lo[3] && lo[2] < lo[4]);
+   g_tradesToday++;
+   g_lastEffSLDist = effSLDist;
+   g_lastEffTPDist = effTPDist;
 
+   ulong ticket = 0;
+   int   pdir   = 0;
+   if(FindOpenPosition(ticket, pdir))
+   {
+      g_hadPosition       = true;
+      g_trackedPositionId = (ulong)PositionGetInteger(POSITION_IDENTIFIER);
+   }
+
+   double actualRiskPct = 0.0;
+   double bal = AccountInfoDouble(ACCOUNT_BALANCE);
+   if(bal > 0.0)
+      actualRiskPct = riskMoney / bal * 100.0;
+
+   g_lastNote = StringFormat("ENTRY %s %.2f lot | TP %s / SL %s | risiko %.2f %s (%.2f%%)",
+                             DirLabel(dir), lot, DistanceText(effTPDist), DistanceText(effSLDist),
+                             riskMoney, AccountInfoString(ACCOUNT_CURRENCY), actualRiskPct);
+
+   PrintFormat("ENTRY %s | %s %.2f lot @ %.5f | SL %.5f (%s) | TP %.5f (%s) | risiko %.2f %s (%.2f%%) | %s%s",
+               DirLabel(dir), _Symbol, lot, entry, sl, DistanceText(effSLDist),
+               tp, DistanceText(effTPDist), riskMoney, AccountInfoString(ACCOUNT_CURRENCY),
+               actualRiskPct, reason,
+               (adjusted ? " | SL/TP diperlebar ke jarak minimum broker" : ""));
    return true;
 }
 
 //+------------------------------------------------------------------+
-//| Market entry (mode CYB_MARKET)                                   |
-//| SL/TP di-swap: SL pakai InpTPatr (dekat), TP pakai InpSLatr      |
+//| Evaluasi setup yang menunggu retest + konfirmasi candle          |
 //+------------------------------------------------------------------+
-void OpenMarket(const int dir, const Snap &s)
+void EvaluateSetup(SMCSetup &s, const MqlRates &r[])
 {
-   double atr   = s.atrSlow;
-   double price = (dir == 1) ? SymbolInfoDouble(_Symbol, SYMBOL_ASK) : SymbolInfoDouble(_Symbol, SYMBOL_BID);
-   double sl    = (dir == 1) ? price - InpTPatr * atr : price + InpTPatr * atr;  // swapped: SL = TP distance
-   double tp    = (dir == 1) ? price + InpSLatr * atr : price - InpSLatr * atr;  // swapped: TP = SL distance
-   sl = NormalizeDouble(sl, _Digits);
-   tp = NormalizeDouble(tp, _Digits);
-   bool ok = (dir == 1) ? trade.Buy(InpLots, _Symbol, 0.0, sl, tp, "CYBER BUY")
-                        : trade.Sell(InpLots, _Symbol, 0.0, sl, tp, "CYBER SELL");
-   if(ok)
-      Print("MARKET ", (dir == 1 ? "BUY" : "SELL"), " opened | sl=", DoubleToString(sl, _Digits),
-            " tp=", DoubleToString(tp, _Digits));
-   else
-      Print("Order send failed | retcode=", (int)trade.ResultRetcode(), " ", trade.ResultRetcodeDescription());
-}
+   if(!s.active)
+      return;
 
-//+------------------------------------------------------------------+
-//| Place pending order: breakout stop or pullback limit             |
-//| SL/TP di-swap: SL pakai InpTPatr (dekat), TP pakai InpSLatr      |
-//+------------------------------------------------------------------+
-void PlacePending(const int dir, const Snap &s)
-{
-   double atr    = s.atrSlow;
-   bool   isStop = (InpEntryMode == CYB_BREAKOUT);
-   double price;
-   if(isStop)
+   // Umur setup dan invalidasi selalu dihitung, termasuk saat cooldown
+   // atau di luar sesi, supaya setup lama tidak menggantung.
+   s.barsLeft--;
+   if(s.barsLeft < 0)
    {
-      if(dir == 1) price = s.highestHigh3 + InpBreakoutATR * atr;
-      else         price = s.lowestLow3   - InpBreakoutATR * atr;
-   }
-   else
-   {
-      if(dir == 1) price = s.close - InpPullbackATR * atr;
-      else         price = s.close + InpPullbackATR * atr;
-   }
-   price = NormalizeDouble(price, _Digits);
-   double sl = NormalizeDouble((dir == 1) ? price - InpTPatr * atr : price + InpTPatr * atr, _Digits);  // swapped
-   double tp = NormalizeDouble((dir == 1) ? price + InpSLatr * atr : price - InpSLatr * atr, _Digits);  // swapped
-
-   if(!EntryStopsOk(dir, isStop, price, sl, tp))
-   {
-      Print("Pending skipped: price or stops too close | dir=", dir,
-            " price=", DoubleToString(price, _Digits),
-            " sl=", DoubleToString(sl, _Digits),
-            " tp=", DoubleToString(tp, _Digits));
-      if(InpFallbackMarket) OpenMarket(dir, s);
+      g_lastNote = StringFormat("Setup %s %s kedaluwarsa (tidak ada retest).", DirLabel(s.dir), s.kind);
+      ResetSetup(s);
       return;
    }
 
-   bool ok = false;
-   if(isStop)
+   double o = r[0].open;
+   double h = r[0].high;
+   double l = r[0].low;
+   double c = r[0].close;
+   double touchBuf = InpZoneTouchBufferPips * g_pip;
+
+   bool   confirmed = false;
+   string via       = "";
+
+   if(s.dir > 0)
    {
-      if(dir == 1) ok = trade.BuyStop(InpLots, price, _Symbol, sl, tp, ORDER_TIME_GTC, 0, "CYBER BUY-STOP");
-      else         ok = trade.SellStop(InpLots, price, _Symbol, sl, tp, ORDER_TIME_GTC, 0, "CYBER SELL-STOP");
-   }
-   else
-   {
-      if(dir == 1) ok = trade.BuyLimit(InpLots, price, _Symbol, sl, tp, ORDER_TIME_GTC, 0, "CYBER BUY-LIMIT");
-      else         ok = trade.SellLimit(InpLots, price, _Symbol, sl, tp, ORDER_TIME_GTC, 0, "CYBER SELL-LIMIT");
-   }
-
-   if(ok)
-   {
-      g_pendingType   = dir;
-      g_pendingTicket = trade.ResultOrder();
-      g_pendingPrice  = price;
-      g_pendingBars   = 0;
-      string kind = isStop ? (dir == 1 ? "BUY-STOP" : "SELL-STOP") : (dir == 1 ? "BUY-LIMIT" : "SELL-LIMIT");
-      Print("PENDING ", kind, " placed | ticket=", IntegerToString((long)g_pendingTicket),
-            " price=", DoubleToString(price, _Digits), " sl=", DoubleToString(sl, _Digits),
-            " tp=", DoubleToString(tp, _Digits), " score=", DoubleToString(s.intensity, 0),
-            " prob=", DoubleToString(s.prob, 0));
-   }
-   else
-   {
-      Print("Order send failed | retcode=", (int)trade.ResultRetcode(), " ", trade.ResultRetcodeDescription());
-      if(InpFallbackMarket) OpenMarket(dir, s);
-   }
-}
-
-//+------------------------------------------------------------------+
-//| Signal calculation (strict = original HUD, auto = M1 scalping)   |
-//+------------------------------------------------------------------+
-void ComputeSetup(const Snap &s, bool &buy, bool &sell)
-{
-   bool strictBuy  = s.bullImpulse && s.trendDir == 1  && s.intensity >= 50.0 &&
-                     s.prob >= InpProbTrigger && s.stochBullCross;
-   bool strictSell = s.bearImpulse && s.trendDir == -1 && s.intensity >= 50.0 &&
-                     s.prob >= InpProbTrigger && s.stochBearCross;
-
-   if(InpSignalMode == CYB_SIGNAL_STRICT)
-   {
-      buy  = strictBuy;
-      sell = strictSell;
-      return;
-   }
-
-   // Auto scalp: trend direction + one momentum check on every closed M1 bar.
-   // This gives many buy/sell entries like the chart in the screenshot.
-   bool fastChop = (s.atrRatio < InpChopThreshold);
-   buy  = (s.trendDir == 1)  && !fastChop &&
-          (s.close > s.open || s.stochK > s.stochD || strictBuy);
-   sell = (s.trendDir == -1) && !fastChop &&
-          (s.close < s.open || s.stochK < s.stochD || strictSell);
-   if(buy && sell) { buy = false; sell = false; }
-}
-
-//+------------------------------------------------------------------+
-//| Signal arrow on the chart (same look as the indicator arrows)    |
-//+------------------------------------------------------------------+
-void DrawSignalArrow(const Snap &s, const int dir, const bool on)
-{
-   if(!InpShowArrows || !on) return;
-   datetime bt = iTime(_Symbol, InpSignalTF, 1);
-   if(bt <= 0) return;
-
-   string name = g_arrowPrefix + (dir > 0 ? "B_" : "S_") + IntegerToString((long)bt);
-   if(ObjectFind(0, name) >= 0) return;
-
-   double atr   = (s.atrSlow > 0.0) ? s.atrSlow : 10.0 * _Point;
-   double price = (dir > 0) ? s.low - 0.25 * atr : s.high + 0.25 * atr;
-   if(!ObjectCreate(0, name, OBJ_ARROW, 0, bt, price)) return;
-
-   ObjectSetInteger(0, name, OBJPROP_ARROWCODE, (dir > 0 ? 233 : 234));
-   ObjectSetInteger(0, name, OBJPROP_COLOR, (dir > 0 ? InpArrowBuy : InpArrowSell));
-   ObjectSetInteger(0, name, OBJPROP_WIDTH, 2);
-   ObjectSetInteger(0, name, OBJPROP_ANCHOR, (dir > 0 ? ANCHOR_TOP : ANCHOR_BOTTOM));
-   ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
-   ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
-   ObjectSetInteger(0, name, OBJPROP_BACK, false);
-}
-
-//+------------------------------------------------------------------+
-//| New bar logic                                                    |
-//+------------------------------------------------------------------+
-void OnNewBar()
-{
-   Snap s;
-   if(!CalcSnap(s)) return;
-   g_snap = s;
-
-   // ---------- 0) signal arrows: drawn on every bar where the setup fires ----------
-   bool buySetup = false, sellSetup = false;
-   ComputeSetup(s, buySetup, sellSetup);
-   DrawSignalArrow(s, +1, buySetup);
-   DrawSignalArrow(s, -1, sellSetup);
-
-   int posDir = GetPositionDir();
-   g_positionDir = posDir;
-
-   // ---------- 1) manage open position (PA exits are optional; TP/SL are broker-side) ----------
-   if(posDir != 0)
-   {
-      g_pendingType   = 0;
-      g_pendingTicket = 0;
-
-      // v2 default: no early PA exit, the trade runs to TP or SL.
-      if(!InpUsePaExits) return;
-
-      bool   exitNow = false;
-      string why     = "";
-      if(posDir == 1)
+      if(c < s.invalidation)
       {
-         if(s.buyWickRej)                                        { exitNow = true; why = "PEAK REJECTION"; }
-         else if(s.stochK < s.stochD && s.stochKPrev > 75)       { exitNow = true; why = "STOCH EXIT"; }
-         else if(s.pivotHigh || s.exhausted || s.trendDir == -1) { exitNow = true; why = "EXHAUSTION/FLIP"; }
-         else if(s.chop)                                         { exitNow = true; why = "CHOP FILTER"; }
-      }
-      else
-      {
-         if(s.sellWickRej)                                       { exitNow = true; why = "PEAK REJECTION"; }
-         else if(s.stochK > s.stochD && s.stochKPrev < 25)       { exitNow = true; why = "STOCH EXIT"; }
-         else if(s.pivotLow || s.exhausted || s.trendDir == 1)   { exitNow = true; why = "EXHAUSTION/FLIP"; }
-         else if(s.chop)                                         { exitNow = true; why = "CHOP FILTER"; }
-      }
-
-      if(exitNow)
-      {
-         CloseAllPositions();
-         Print("EXIT ", (posDir == 1 ? "BUY" : "SELL"), " | reason=", why);
-         g_positionDir = 0;
-      }
-      return;
-   }
-
-   // ---------- 2) manage pending stop order ----------
-   if(g_pendingType != 0)
-   {
-      if(!OrderSelect(g_pendingTicket))
-      {
-         // order was filled, deleted or expired by the broker
-         g_pendingType   = 0;
-         g_pendingTicket = 0;
+         g_lastNote = StringFormat("Setup BUY %s batal: close %s < invalidasi %s.",
+                                   s.kind, DoubleToString(c, g_digits),
+                                   DoubleToString(s.invalidation, g_digits));
+         ResetSetup(s);
          return;
       }
 
-      g_pendingBars++;
-
-      bool   cancelOrder = false;
-      string why         = "";
-      int tdir = InpFade ? -s.trendDir : s.trendDir;
-      if(g_pendingBars >= InpMaxExpiration)      { cancelOrder = true; why = "TIMEOUT"; }
-      else if(s.chop)                            { cancelOrder = true; why = "CHOP"; }
-      else if(g_pendingType == 1  && tdir == -1) { cancelOrder = true; why = "FLIP"; }
-      else if(g_pendingType == -1 && tdir == 1)  { cancelOrder = true; why = "FLIP"; }
-
-      if(cancelOrder)
+      // Retest zona + candle close bullish kembali di atas batas bawah zona.
+      if(s.obValid && l <= s.obTop + touchBuf && c >= s.obBottom && c >= o)
       {
-         if(trade.OrderDelete(g_pendingTicket))
-            Print("PENDING order canceled | reason=", why);
-         g_pendingType   = 0;
-         g_pendingTicket = 0;
+         confirmed = true;
+         via       = "OB";
       }
+      if(!confirmed && s.fvgValid && l <= s.fvgTop + touchBuf && c >= s.fvgBottom && c >= o)
+      {
+         confirmed = true;
+         via       = "FVG";
+      }
+   }
+   else
+   {
+      if(c > s.invalidation)
+      {
+         g_lastNote = StringFormat("Setup SELL %s batal: close %s > invalidasi %s.",
+                                   s.kind, DoubleToString(c, g_digits),
+                                   DoubleToString(s.invalidation, g_digits));
+         ResetSetup(s);
+         return;
+      }
+
+      // Retest zona + candle close bearish kembali di bawah batas atas zona.
+      if(s.obValid && h >= s.obBottom - touchBuf && c <= s.obTop && c <= o)
+      {
+         confirmed = true;
+         via       = "OB";
+      }
+      if(!confirmed && s.fvgValid && h >= s.fvgBottom - touchBuf && c <= s.fvgTop && c <= o)
+      {
+         confirmed = true;
+         via       = "FVG";
+      }
+   }
+
+   if(!confirmed)
+      return;
+
+   string both = ((s.obValid && s.fvgValid) ? " (OB+FVG aktif)" : "");
+   string reason = StringFormat("SMC %s %s retest%s%s", s.kind, via, both,
+                                (s.sweep ? " + liquidity sweep" : ""));
+
+   if(OpenTrade(s.dir, reason))
+      ResetSetup(s);
+}
+
+//+------------------------------------------------------------------+
+//| Proses break struktur: buat setup POI baru                       |
+//+------------------------------------------------------------------+
+void HandleBreak(const MqlRates &r[], const bool bullish, const double brokenLevel)
+{
+   bool sweep = false;
+   if(bullish)
+      sweep = HasBullishSweep(r, InpSweepLookback, InpSweepPivotBars);
+   else
+      sweep = HasBearishSweep(r, InpSweepLookback, InpSweepPivotBars);
+
+   string kind;
+   if(bullish)
+      kind = (g_trend < 0 ? "CHoCH" : "BOS");
+   else
+      kind = (g_trend > 0 ? "CHoCH" : "BOS");
+
+   int prevTrend = g_trend;
+   g_trend = (bullish ? 1 : -1);
+
+   // Mode flow hanya memakai arah struktur (g_trend) sebagai filter SMC;
+   // tidak menunggu retest OB/FVG, sehingga entry jauh lebih sering.
+   if(InpSignalMode == MODE_SMC_EMA_FLOW)
+   {
+      ResetSetup(g_buySetup);
+      ResetSetup(g_sellSetup);
+      g_lastNote = StringFormat("Struktur SMC: %s %s di %s%s.",
+                                (bullish ? "BULLISH" : "BEARISH"), kind,
+                                DoubleToString(brokenLevel, g_digits),
+                                (sweep ? " + liquidity sweep" : ""));
+      PrintFormat("STRUKTUR SMC: %s %s | break level %.5f | sweep %s | flow EMA akan mengikuti arah ini",
+                  (bullish ? "BULLISH" : "BEARISH"), kind, brokenLevel, (sweep ? "YA" : "tidak"));
       return;
    }
 
-   // ---------- 3) look for a new setup ----------
-   if(g_pendingType == 0)
+   SMCSetup fresh;
+   ResetSetup(fresh);
+   fresh.dir   = (bullish ? 1 : -1);
+   fresh.kind  = kind;
+   fresh.sweep = sweep;
+
+   if(InpRequireLiquiditySweep && !sweep)
    {
-      FindPending();
-      if(g_pendingType != 0) return;
+      // Arah struktur sudah berubah: setup lama ke dua arah tidak relevan.
+      ResetSetup(g_buySetup);
+      ResetSetup(g_sellSetup);
+      g_lastNote = StringFormat("Break %s %s diabaikan: tidak ada liquidity sweep dalam %d bar.",
+                                (bullish ? "bullish" : "bearish"), kind, InpSweepLookback);
+      PrintFormat("BREAK %s %s di %.5f diabaikan (syarat sweep aktif, sweep tidak ditemukan).",
+                  (bullish ? "BULLISH" : "BEARISH"), kind, brokenLevel);
+      return;
    }
 
-   int dirn = 0;
-   if(buySetup && !sellSetup)       dirn = 1;
-   else if(sellSetup && !buySetup)  dirn = -1;
-   if(dirn == 0) return;
+   if(InpUseOrderBlock)
+   {
+      if(bullish)
+         fresh.obValid = FindBullishOB(r, InpOBLookback, fresh.obTop, fresh.obBottom);
+      else
+         fresh.obValid = FindBearishOB(r, InpOBLookback, fresh.obTop, fresh.obBottom);
+   }
 
-   if(InpFade) dirn = -dirn;
-   if(InpEntryMode == CYB_MARKET) OpenMarket(dirn, s);
-   else                           PlacePending(dirn, s);
+   if(InpUseFVG)
+   {
+      if(bullish)
+         fresh.fvgValid = FindBullishFVG(r, InpFVGLookback, fresh.fvgTop, fresh.fvgBottom);
+      else
+         fresh.fvgValid = FindBearishFVG(r, InpFVGLookback, fresh.fvgTop, fresh.fvgBottom);
+   }
+
+   if(!fresh.obValid && !fresh.fvgValid)
+   {
+      ResetSetup(g_buySetup);
+      ResetSetup(g_sellSetup);
+      g_lastNote = StringFormat("Break %s %s tanpa POI valid; setup dilewati.",
+                                (bullish ? "bullish" : "bearish"), kind);
+      PrintFormat("BREAK %s %s di %.5f: tidak ada OB/FVG valid dalam lookback.",
+                  (bullish ? "BULLISH" : "BEARISH"), kind, brokenLevel);
+      return;
+   }
+
+   double invBuf = InpInvalidationBufferPips * g_pip;
+   if(bullish)
+   {
+      double lowLimit = DBL_MAX;
+      if(fresh.obValid)
+         lowLimit = MathMin(lowLimit, fresh.obBottom);
+      if(fresh.fvgValid)
+         lowLimit = MathMin(lowLimit, fresh.fvgBottom);
+      fresh.invalidation = lowLimit - invBuf;
+   }
+   else
+   {
+      double highLimit = -DBL_MAX;
+      if(fresh.obValid)
+         highLimit = MathMax(highLimit, fresh.obTop);
+      if(fresh.fvgValid)
+         highLimit = MathMax(highLimit, fresh.fvgTop);
+      fresh.invalidation = highLimit + invBuf;
+   }
+
+   fresh.active   = true;
+   fresh.barsLeft = InpSetupExpiryBars;
+
+   if(bullish)
+   {
+      g_buySetup = fresh;
+      ResetSetup(g_sellSetup);
+   }
+   else
+   {
+      g_sellSetup = fresh;
+      ResetSetup(g_buySetup);
+   }
+
+   string extra = (prevTrend != 0 && prevTrend != fresh.dir ? " (perubahan arah struktur)" : "");
+   g_lastNote = StringFormat("Setup %s %s%s | POI %s | zona %s | inv %s",
+                             DirLabel(fresh.dir), fresh.kind, (sweep ? " + Sweep" : ""),
+                             PoiLabel(fresh), SetupZoneText(fresh),
+                             DoubleToString(fresh.invalidation, g_digits));
+
+   PrintFormat("SETUP %s | %s%s%s | break level %.5f | POI %s | zona %s | invalidation %.5f | expiry %d bar",
+               DirLabel(fresh.dir), fresh.kind, (sweep ? " + liquidity sweep" : ""), extra,
+               brokenLevel, PoiLabel(fresh), SetupZoneText(fresh),
+               fresh.invalidation, InpSetupExpiryBars);
 }
 
 //+------------------------------------------------------------------+
-//| Stats from deal history (magic + symbol filtered)                 |
+//| Cari break struktur pada bar yang baru saja close                |
 //+------------------------------------------------------------------+
-void CalcStats(const datetime from, const datetime to, int &trades, int &wins, double &net)
+void ScanForBreaks(const MqlRates &r[])
 {
-   trades = 0; wins = 0; net = 0.0;
-   if(!HistorySelect(from, to)) return;
-   int total = HistoryDealsTotal();
-   long curPos = 0;
-   double cur = 0.0;
-   bool have = false;
-   for(int i = 0; i < total; i++)
+   double sh = 0.0, sl = 0.0;
+   int    shIdx = -1, slIdx = -1;
+
+   bool hasSH = FindRecentSwingHigh(r, InpSwingStrength, InpStructureLookback, sh, shIdx);
+   bool hasSL = FindRecentSwingLow(r, InpSwingStrength, InpStructureLookback, sl, slIdx);
+
+   double tol = g_point * 0.5;
+   bool bullBreak = (hasSH && r[0].close > sh + tol && r[1].close <= sh + tol);
+   bool bearBreak = (hasSL && r[0].close < sl - tol && r[1].close >= sl - tol);
+
+   // Outside bar yang menembus high dan low sekaligus: ikuti arah body.
+   if(bullBreak && bearBreak)
    {
-      ulong tk = HistoryDealGetTicket(i);
-      if(tk == 0) continue;
-      if(HistoryDealGetString(tk, DEAL_SYMBOL) != _Symbol) continue;
-      if((ulong)HistoryDealGetInteger(tk, DEAL_MAGIC) != InpMagic) continue;
-      long entry = HistoryDealGetInteger(tk, DEAL_ENTRY);
-      if(entry != DEAL_ENTRY_OUT && entry != DEAL_ENTRY_OUT_BY) continue;
-      long posId = HistoryDealGetInteger(tk, DEAL_POSITION_ID);
-      double p = HistoryDealGetDouble(tk, DEAL_PROFIT) + HistoryDealGetDouble(tk, DEAL_SWAP) +
-                 HistoryDealGetDouble(tk, DEAL_COMMISSION) + HistoryDealGetDouble(tk, DEAL_FEE);
-      if(have && posId != curPos)
-      {
-         trades++; if(cur > 0.0) wins++; net += cur;
-         cur = 0.0;
-      }
-      curPos = posId; cur += p; have = true;
+      if(r[0].close >= r[0].open)
+         bearBreak = false;
+      else
+         bullBreak = false;
    }
-   if(have) { trades++; if(cur > 0.0) wins++; net += cur; }
-}
 
-datetime DayStart(const datetime t)
-{
-   MqlDateTime dt; TimeToStruct(t, dt);
-   dt.hour = 0; dt.min = 0; dt.sec = 0;
-   return StructToTime(dt);
-}
-
-datetime MonthStart(const datetime t)
-{
-   MqlDateTime dt; TimeToStruct(t, dt);
-   dt.day = 1; dt.hour = 0; dt.min = 0; dt.sec = 0;
-   return StructToTime(dt);
+   if(bullBreak)
+      HandleBreak(r, true, sh);
+   else if(bearBreak)
+      HandleBreak(r, false, sl);
 }
 
 //+------------------------------------------------------------------+
-//| Journal log: every new opened position (entry, SL, TP, day count) |
+//| EMA M1: nilai dari bar yang sudah close (tidak repaint)         |
 //+------------------------------------------------------------------+
-void LogNewEntries()
+bool UpdateEMAValues()
 {
-   datetime now = TimeCurrent();
-   if(DayStart(now) != g_entryDay)
-   {
-      g_entryDay     = DayStart(now);
-      g_entriesToday = 0;
-   }
+   if(g_hEMAFast == INVALID_HANDLE || g_hEMASlow == INVALID_HANDLE || g_hEMATrend == INVALID_HANDLE)
+      return false;
 
-   // remove tickets that are no longer open
-   for(int i = ArraySize(g_seenPos) - 1; i >= 0; i--)
-   {
-      if(!PositionSelectByTicket(g_seenPos[i]))
-      {
-         int n = ArraySize(g_seenPos);
-         for(int k = i; k < n - 1; k++) g_seenPos[k] = g_seenPos[k + 1];
-         ArrayResize(g_seenPos, n - 1);
-      }
-   }
+   double f[], s[], t[];
+   ArraySetAsSeries(f, true);
+   ArraySetAsSeries(s, true);
+   ArraySetAsSeries(t, true);
 
-   // log every position of this EA that is not logged yet
-   for(int i = PositionsTotal() - 1; i >= 0; i--)
-   {
-      ulong tk = PositionGetTicket(i);
-      if(tk == 0) continue;
-      if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
-      if((ulong)PositionGetInteger(POSITION_MAGIC) != InpMagic) continue;
+   if(CopyBuffer(g_hEMAFast, 0, 1, 3, f) < 3)
+      return false;
+   if(CopyBuffer(g_hEMASlow, 0, 1, 3, s) < 3)
+      return false;
+   if(CopyBuffer(g_hEMATrend, 0, 1, 3, t) < 3)
+      return false;
 
-      bool seen = false;
-      for(int k = 0; k < ArraySize(g_seenPos); k++)
-         if(g_seenPos[k] == tk) { seen = true; break; }
-      if(seen) continue;
-
-      int n = ArraySize(g_seenPos);
-      ArrayResize(g_seenPos, n + 1);
-      g_seenPos[n] = tk;
-
-      g_entriesToday++;
-      long   ptype = PositionGetInteger(POSITION_TYPE);
-      double px    = PositionGetDouble(POSITION_PRICE_OPEN);
-      double sl    = PositionGetDouble(POSITION_SL);
-      double tp    = PositionGetDouble(POSITION_TP);
-      double vol   = PositionGetDouble(POSITION_VOLUME);
-
-      PrintFormat("ENTRY #%d today | %s %s %s @ %s | SL %s | TP %s | ticket=%s",
-                  g_entriesToday, _Symbol,
-                  (ptype == POSITION_TYPE_BUY ? "BUY" : "SELL"),
-                  DoubleToString(vol, 2), DoubleToString(px, _Digits),
-                  (sl > 0.0 ? DoubleToString(sl, _Digits) : "-"),
-                  (tp > 0.0 ? DoubleToString(tp, _Digits) : "-"),
-                  IntegerToString((long)tk));
-   }
-}
-
-double FloatingPL()
-{
-   double pl = 0.0;
-   for(int i = PositionsTotal() - 1; i >= 0; i--)
-   {
-      ulong tk = PositionGetTicket(i);
-      if(tk == 0) continue;
-      if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
-      if((ulong)PositionGetInteger(POSITION_MAGIC) != InpMagic) continue;
-      pl += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
-   }
-   return pl;
+   g_emaF0 = f[0];
+   g_emaF1 = f[1];
+   g_emaS0 = s[0];
+   g_emaS1 = s[1];
+   g_emaT0 = t[0];
+   return (g_emaF0 > 0.0 && g_emaS0 > 0.0 && g_emaT0 > 0.0);
 }
 
 //+------------------------------------------------------------------+
-//| On-chart table                                                   |
+//| Arah flow: EMA stack + slope + close vs EMA trend + bias SMC     |
 //+------------------------------------------------------------------+
-void SetRow(const int row, const string text, color clr)
+int GetFlowDirection()
 {
-   string name = g_prefix + "R" + IntegerToString(row);
-   if(ObjectFind(0, name) < 0)
+   if(!g_emaReady || ArraySize(g_rates) < 2)
+      return 0;
+
+   double c = g_rates[0].close;
+
+   // BUY : EMA fast > EMA slow, EMA fast naik, close di atas EMA trend.
+   // SELL: EMA fast < EMA slow, EMA fast turun, close di bawah EMA trend.
+   bool buy  = (g_emaF0 > g_emaS0) && (g_emaF0 > g_emaF1) && (c > g_emaT0);
+   bool sell = (g_emaF0 < g_emaS0) && (g_emaF0 < g_emaF1) && (c < g_emaT0);
+   if(buy == sell)
+      return 0;
+
+   int dir = (buy ? 1 : -1);
+   if(!InpRequireSMCBias)
+      return dir;
+
+   // Sebelum break pertama terdeteksi (misal EA baru dipasang), ikuti EMA.
+   if(g_trend == 0)
+      return dir;
+
+   // Setelah itu entry hanya searah struktur SMC terakhir (BOS/CHoCH).
+   return (g_trend == dir ? dir : 0);
+}
+
+string FlowDirLabel(const int d)
+{
+   if(d > 0)
+      return "BUY";
+   if(d < 0)
+      return "SELL";
+   return "TUNGGU";
+}
+
+// Konfirmasi tick: harga saat ini harus di sisi EMA fast yang benar.
+bool TickConfirmsFlow(const int dir)
+{
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   if(ask <= 0.0 || bid <= 0.0 || g_emaF0 <= 0.0)
+      return false;
+   if(dir > 0)
+      return (bid >= g_emaF0);
+   if(dir < 0)
+      return (ask <= g_emaF0);
+   return false;
+}
+
+string FlowReason()
+{
+   string struktur = "NETRAL";
+   if(g_trend > 0)
+      struktur = "BULLISH";
+   else if(g_trend < 0)
+      struktur = "BEARISH";
+   return StringFormat("SMC+EMA flow: EMA(%d/%d/%d) %s, close%sEMA%d, struktur %s, tick di sisi EMA%d",
+                       InpEMAFast, InpEMASlow, InpEMATrend,
+                       (g_emaF0 > g_emaS0 ? "bullish" : "bearish"),
+                       (g_rates[0].close > g_emaT0 ? ">" : "<"), InpEMATrend,
+                       struktur, InpEMAFast);
+}
+
+//+------------------------------------------------------------------+
+//| Evaluasi entry flow pada setiap tick (hanya saat tidak ada posisi)|
+//+------------------------------------------------------------------+
+void TryFlowEntry()
+{
+   if(InpSignalMode != MODE_SMC_EMA_FLOW)
+      return;
+   if(!g_emaReady || g_flowDir == 0)
+      return;
+   if(CountOpenPositions() > 0)
+      return;
+
+   datetime bar = iTime(_Symbol, PERIOD_M1, 0);
+   if(bar <= 0)
+      return;
+   if(InpOneEntryPerBar && g_lastEntryBar == bar)
+      return;
+   // Setelah satu percobaan gagal di bar ini (spread/margin/cooldown/filter),
+   // jangan spam order tiap tick; coba lagi di bar M1 berikutnya.
+   if(g_lastFailedEntryBar == bar)
+      return;
+   if(!TickConfirmsFlow(g_flowDir))
+      return;
+
+   string before = g_lastNote;
+   if(OpenTrade(g_flowDir, FlowReason()))
    {
-      ObjectCreate(0, name, OBJ_LABEL, 0, 0, 0);
-      ObjectSetInteger(0, name, OBJPROP_CORNER, CORNER_LEFT_UPPER);
-      ObjectSetInteger(0, name, OBJPROP_XDISTANCE, InpTableX + 8);
-      ObjectSetInteger(0, name, OBJPROP_YDISTANCE, InpTableY + 8 + row * 16);
-      ObjectSetString(0, name, OBJPROP_FONT, "Consolas");
-      ObjectSetInteger(0, name, OBJPROP_FONTSIZE, 9);
-      ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
-      ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
+      g_lastEntryBar = bar;
+      UpdatePanel();
    }
-   ObjectSetString(0, name, OBJPROP_TEXT, text);
-   ObjectSetInteger(0, name, OBJPROP_COLOR, clr);
-}
-
-string WRText(const int trades, const int wins)
-{
-   if(trades <= 0) return "-";
-   return DoubleToString(100.0 * wins / trades, 1) + "%";
-}
-
-void DrawTable()
-{
-   if(!InpShowTable) return;
-   string bg = g_prefix + "BG";
-   if(ObjectFind(0, bg) < 0)
+   else
    {
-      ObjectCreate(0, bg, OBJ_RECTANGLE_LABEL, 0, 0, 0);
-      ObjectSetInteger(0, bg, OBJPROP_CORNER, CORNER_LEFT_UPPER);
-      ObjectSetInteger(0, bg, OBJPROP_XDISTANCE, InpTableX);
-      ObjectSetInteger(0, bg, OBJPROP_YDISTANCE, InpTableY);
-      ObjectSetInteger(0, bg, OBJPROP_XSIZE, 360);
-      ObjectSetInteger(0, bg, OBJPROP_YSIZE, 200);
-      ObjectSetInteger(0, bg, OBJPROP_BGCOLOR, C'12,16,32');
-      ObjectSetInteger(0, bg, OBJPROP_COLOR, clrDimGray);
-      ObjectSetInteger(0, bg, OBJPROP_BACK, false);
-      ObjectSetInteger(0, bg, OBJPROP_SELECTABLE, false);
-      ObjectSetInteger(0, bg, OBJPROP_HIDDEN, true);
+      g_lastFailedEntryBar = bar;
+      if(g_lastNote != before)
+         UpdatePanel();
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Panel info di chart                                              |
+//+------------------------------------------------------------------+
+string SetupSummary(const SMCSetup &s)
+{
+   if(!s.active)
+      return "-";
+   return StringFormat("%s %s%s | zona %s | inv %s | sisa %d bar",
+                       s.kind, PoiLabel(s), (s.sweep ? " + Sweep" : ""),
+                       SetupZoneText(s), DoubleToString(s.invalidation, g_digits),
+                       MathMax(0, s.barsLeft));
+}
+
+void UpdatePanel()
+{
+   if(!InpShowPanel)
+      return;
+
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double spreadPrice = MathMax(0.0, ask - bid);
+   double spreadValue = SpreadInUnit(spreadPrice);
+   string ccy = AccountInfoString(ACCOUNT_CURRENCY);
+
+   ulong ticket = 0;
+   int   pdir   = 0;
+   string posText = "TIDAK ADA";
+   if(FindOpenPosition(ticket, pdir))
+   {
+      double vol    = PositionGetDouble(POSITION_VOLUME);
+      double profit = PositionGetDouble(POSITION_PROFIT);
+      posText = StringFormat("%s %.2f lot | floating P/L %.2f %s",
+                             DirLabel(pdir), vol, profit, ccy);
    }
 
-   datetime now = TimeCurrent();
-   int nD, wD, nM, wM, nT, wT;
-   double pD, pM, pT;
-   CalcStats(DayStart(now),   now, nD, wD, pD);
-   CalcStats(MonthStart(now), now, nM, wM, pM);
-   CalcStats(D'2000.01.01',   now, nT, wT, pT);
+   string trendText = "NETRAL";
+   if(g_trend > 0)
+      trendText = "BULLISH";
+   else if(g_trend < 0)
+      trendText = "BEARISH";
 
-   string cur = AccountInfoString(ACCOUNT_CURRENCY);
-   double bal = AccountInfoDouble(ACCOUNT_BALANCE);
-   double eq  = AccountInfoDouble(ACCOUNT_EQUITY);
-   double fl  = FloatingPL();
+   string coolText = "tidak";
+   if(TimeCurrent() < g_cooldownUntil)
+      coolText = TimeToString(g_cooldownUntil, TIME_MINUTES);
 
-   string status = "FLAT";
-   if(g_positionDir == 1)       status = "LONG";
-   else if(g_positionDir == -1) status = "SHORT";
-   else if(g_pendingType == 1)  status = "BUY PENDING @ " + DoubleToString(g_pendingPrice, _Digits);
-   else if(g_pendingType == -1) status = "SELL PENDING @ " + DoubleToString(g_pendingPrice, _Digits);
+   string lotText;
+   if(InpLotSize > 0.0)
+      lotText = StringFormat("Lot tetap %.2f (auto risk nonaktif)", InpLotSize);
+   else
+      lotText = StringFormat("Auto lot: risiko %.2f%% balance (%s)", InpRiskPercent, ccy);
 
-   int spread = (int)SymbolInfoInteger(_Symbol, SYMBOL_SPREAD);
-   color cPos = clrLime;
-   color cNeg = clrTomato;
-   color cTxt = clrWhite;
+   double reqTP   = TPInputDistance();
+   double reqSL   = SLInputDistance();
+   double minSL   = g_minStopDist + g_point;
+   double minTP   = spreadPrice + g_minStopDist + g_point;
+   string modeTxt = (InpSignalMode == MODE_SMC_EMA_FLOW ? "SMC + EMA FLOW" : "SMC POI RETEST");
 
-   SetRow(0,  "FX CYBER M1 SCALPER v3.21  " + _Symbol + " " + EnumToString(InpSignalTF), clrDeepSkyBlue);
-   SetRow(1,  StringFormat("%-11s %s %.2f", "Balance", cur, bal), cTxt);
-   SetRow(2,  StringFormat("%-11s %s %.2f  Float %.2f", "Equity", cur, eq, fl), fl >= 0 ? cTxt : cNeg);
-   SetRow(3,  "--------------------------------------------", clrDimGray);
-   SetRow(4,  StringFormat("%-11s %.2f  %d trades  WR %s", "Today", pD, nD, WRText(nD, wD)), pD >= 0 ? cPos : cNeg);
-   SetRow(5,  StringFormat("%-11s %.2f  %d trades  WR %s", "This month", pM, nM, WRText(nM, wM)), pM >= 0 ? cPos : cNeg);
-   SetRow(6,  StringFormat("%-11s %.2f  %d trades  WR %s", "All time", pT, nT, WRText(nT, wT)), pT >= 0 ? cPos : cNeg);
-   SetRow(7,  "--------------------------------------------", clrDimGray);
-   SetRow(8,  StringFormat("%-11s %d win / %d loss", "Result", wT, nT - wT), cTxt);
-   SetRow(9,  StringFormat("%-11s %s", "Status", status), clrGold);
-   SetRow(10, StringFormat("%-11s %d pts    ATR %.5f", "Spread", spread, g_snap.atrSlow), cTxt);
-}
+   string txt = "=== SMC + EMA SCALPER CENT v2.02 ===\n";
+   txt += StringFormat("Simbol: %s | Chart: %s | Sinyal: M1 | Magic: %d | Mode: %s\n",
+                       _Symbol, EnumToString(_Period), InpMagic, modeTxt);
+   txt += StringFormat("Harga: %s / %s | Spread: %s (maks %s)\n",
+                       DoubleToString(bid, g_digits), DoubleToString(ask, g_digits),
+                       UnitValueText(spreadValue), UnitValueText(InpMaxSpreadValue));
+   txt += StringFormat("TP/SL: %s / %s | TP = %.2f x SL | Min broker: SL %s, TP %s\n",
+                       DistanceText(reqTP), DistanceText(reqSL),
+                       (reqSL > 0.0 ? reqTP / reqSL : 0.0),
+                       DistanceText(minSL), DistanceText(minTP));
+   txt += "Trigger SL/TP: BUY di Bid (chart), SELL di Ask (chart+spread); level dihitung dari harga trigger.\n";
+   txt += StringFormat("Balance: %.2f %s | %s\n", AccountInfoDouble(ACCOUNT_BALANCE), ccy, lotText);
+   txt += StringFormat("Posisi: %s\n", posText);
+   txt += StringFormat("Entry hari ini: %d / %d | Cooldown s/d: %s | Sesi: %s\n",
+                       g_tradesToday, InpMaxTradesPerDay, coolText,
+                       (IsSessionAllowed() ? "AKTIF" : "TUTUP"));
 
-void RemoveTable()
-{
-   ObjectsDeleteAll(0, g_prefix);
-}
+   if(InpSignalMode == MODE_SMC_EMA_FLOW)
+   {
+      string emaTxt = "belum siap";
+      if(g_emaReady)
+         emaTxt = StringFormat("fast %s | slow %s | trend %s",
+                               DoubleToString(g_emaF0, g_digits),
+                               DoubleToString(g_emaS0, g_digits),
+                               DoubleToString(g_emaT0, g_digits));
+      txt += StringFormat("EMA(%d/%d/%d): %s\n", InpEMAFast, InpEMASlow, InpEMATrend, emaTxt);
+      txt += StringFormat("Flow EMA+SMC: %s | Struktur SMC: %s\n",
+                          FlowDirLabel(g_flowDir), trendText);
+      txt += "Aturan flow: BUY = EMA fast>slow, EMA fast naik, close>EMA trend, struktur SMC bullish.\n";
+      txt += "             SELL = kebalikannya. Sinyal dicek tiap tick, satu posisi.\n";
+      txt += StringFormat("Maks 1 entry per bar M1: %s | Tutup jika arah berbalik: %s\n",
+                          (InpOneEntryPerBar ? "YA" : "TIDAK"),
+                          (InpCloseOnOpposite ? "YA" : "TIDAK"));
+   }
+   else
+   {
+      txt += StringFormat("Struktur terakhir: %s\n", trendText);
+      txt += "Setup BUY : " + SetupSummary(g_buySetup) + "\n";
+      txt += "Setup SELL: " + SetupSummary(g_sellSetup) + "\n";
+      txt += "Aturan retest: BOS/CHoCH -> OB/FVG -> retest + konfirmasi candle M1.\n";
+   }
 
-//+------------------------------------------------------------------+
-//| Chart comment                                                    |
-//+------------------------------------------------------------------+
-void UpdateComment()
-{
-   string status = "FLAT";
-   if(g_positionDir == 1)        status = "LONG";
-   else if(g_positionDir == -1)  status = "SHORT";
-   else if(g_pendingType == 1)   status = "PENDING BUY @ " + DoubleToString(g_pendingPrice, _Digits);
-   else if(g_pendingType == -1)  status = "PENDING SELL @ " + DoubleToString(g_pendingPrice, _Digits);
+   txt += "Status: " + g_lastNote + "\n";
+   txt += "Tekan tombol EA OFF untuk menghentikan entry otomatis (posisi lama dikelola SL/TP).";
 
-   string txt = "FX Cyber HUD Matrix v13 - AutoTrader\n";
-   txt += "State: " + status + "\n";
-   txt += "Trend: " + (g_snap.trendDir == 1 ? "UP" : "DOWN") + "   Chop: " + (g_snap.chop ? "YES" : "no") + "\n";
-   txt += "Score: " + DoubleToString(g_snap.intensity, 0) + " / 100   Prob: " + DoubleToString(g_snap.prob, 0) + " %\n";
-   txt += "ATR slow: " + DoubleToString(g_snap.atrSlow, _Digits) + "\n";
    Comment(txt);
 }
 
 //+------------------------------------------------------------------+
-//| Tick                                                             |
+//| New bar M1                                                       |
 //+------------------------------------------------------------------+
+void OnNewBar()
+{
+   UpdateTradesToday();
+   TrackOpenPosition();
+
+   int need = InpStructureLookback + InpSwingStrength + 10;
+   need = MathMax(need, InpSweepLookback + InpSweepPivotBars + 5);
+   need = MathMax(need, InpOBLookback + 5);
+   need = MathMax(need, InpFVGLookback + 5);
+   need = MathMax(need, InpEMATrend + 20);
+
+   int copied = CopyClosedRates(g_rates, need);
+   int minNeeded = MathMax(InpStructureLookback + 5, InpSwingStrength * 2 + 5);
+   minNeeded = MathMax(minNeeded, InpEMATrend + 5);
+   if(copied < minNeeded)
+   {
+      g_lastNote = StringFormat("Data M1 belum cukup (%d bar). Menunggu histori.",
+                                copied);
+      UpdatePanel();
+      return;
+   }
+
+   g_emaReady = UpdateEMAValues();
+
+   //-----------------------------------------------------------------
+   // MODE DEFAULT: SMC + EMA flow (frekuensi tinggi)
+   //-----------------------------------------------------------------
+   if(InpSignalMode == MODE_SMC_EMA_FLOW)
+   {
+      // Update struktur SMC lebih dulu, termasuk saat masih ada posisi.
+      ScanForBreaks(g_rates);
+      g_flowDir = (g_emaReady ? GetFlowDirection() : 0);
+
+      if(!g_emaReady)
+      {
+         g_lastNote = "EMA belum siap; menunggu data/handle EMA M1.";
+         UpdatePanel();
+         return;
+      }
+
+      ulong ticket = 0;
+      int   pdir   = 0;
+      if(FindOpenPosition(ticket, pdir))
+      {
+         if(InpCloseOnOpposite && g_flowDir != 0 && g_flowDir != pdir)
+         {
+            string note = StringFormat("Arah EMA+SMC berbalik ke %s; posisi %s ditutup.",
+                                       FlowDirLabel(g_flowDir), DirLabel(pdir));
+            if(trade.PositionClose(ticket))
+            {
+               Print("CLOSE OPPOSITE | ", note);
+               TrackOpenPosition(); // hitung net P/L + cooldown
+               g_lastNote = note;
+            }
+            else
+            {
+               g_lastNote = StringFormat("Gagal menutup posisi: retcode=%u %s",
+                                         trade.ResultRetcode(), trade.ResultRetcodeDescription());
+               PrintFormat("CLOSE OPPOSITE GAGAL: retcode=%u (%s)",
+                           trade.ResultRetcode(), trade.ResultRetcodeDescription());
+            }
+         }
+         else
+         {
+            g_lastNote = StringFormat("Posisi %s aktif | flow %s | menunggu TP/SL atau sinyal balik.",
+                                      DirLabel(pdir), FlowDirLabel(g_flowDir));
+         }
+      }
+      else
+      {
+         if(g_flowDir == 0)
+            g_lastNote = "Flow EMA+SMC belum searah; menunggu bar M1 berikutnya.";
+         else
+            g_lastNote = StringFormat("Flow %s aktif; cek entry tiap tick (maks 1/bar M1: %s).",
+                                      FlowDirLabel(g_flowDir),
+                                      (InpOneEntryPerBar ? "YA" : "TIDAK"));
+      }
+
+      UpdatePanel();
+      return;
+   }
+
+   //-----------------------------------------------------------------
+   // MODE SELEKTIF: SMC POI retest (perilaku v1)
+   //-----------------------------------------------------------------
+   if(CountOpenPositions() > 0)
+   {
+      ResetSetup(g_buySetup);
+      ResetSetup(g_sellSetup);
+      g_lastNote = "Posisi aktif; menunggu SL/TP tersentuh.";
+      UpdatePanel();
+      return;
+   }
+
+   // Filter entry (cooldown, sesi, batas harian, spread) diperiksa di OpenTrade().
+   EvaluateSetup(g_buySetup, g_rates);
+   if(CountOpenPositions() == 0)
+      EvaluateSetup(g_sellSetup, g_rates);
+
+   if(CountOpenPositions() == 0)
+      ScanForBreaks(g_rates);
+
+   UpdatePanel();
+}
+
+//+------------------------------------------------------------------+
+//| Event handlers                                                   |
+//+------------------------------------------------------------------+
+int OnInit()
+{
+   g_point = SymbolInfoDouble(_Symbol, SYMBOL_POINT);
+   g_digits = (int)SymbolInfoInteger(_Symbol, SYMBOL_DIGITS);
+   if(g_point <= 0.0 || g_digits < 0)
+   {
+      Print("INIT GAGAL: point/digits simbol tidak valid.");
+      return INIT_FAILED;
+   }
+
+   // Validasi input utama
+   if(InpMagic <= 0)
+   {
+      Print("INIT GAGAL: InpMagic harus > 0.");
+      return INIT_PARAMETERS_INCORRECT;
+   }
+   if(InpTPValue <= 0.0 || InpSLValue <= 0.0)
+   {
+      Print("INIT GAGAL: InpTPValue dan InpSLValue harus > 0.");
+      return INIT_PARAMETERS_INCORRECT;
+   }
+   if(InpPipSizeOverride < 0.0)
+   {
+      Print("INIT GAGAL: InpPipSizeOverride tidak boleh negatif.");
+      return INIT_PARAMETERS_INCORRECT;
+   }
+   if(InpEMAFast < 2 || InpEMASlow <= InpEMAFast || InpEMATrend <= InpEMASlow)
+   {
+      Print("INIT GAGAL: EMA harus memenuhi 2 <= InpEMAFast < InpEMASlow < InpEMATrend.");
+      return INIT_PARAMETERS_INCORRECT;
+   }
+   if(InpLotSize < 0.0)
+   {
+      Print("INIT GAGAL: InpLotSize tidak boleh negatif (0 = auto lot).");
+      return INIT_PARAMETERS_INCORRECT;
+   }
+   if(InpLotSize == 0.0 && InpRiskPercent <= 0.0)
+   {
+      Print("INIT GAGAL: InpRiskPercent harus > 0 saat InpLotSize = 0.");
+      return INIT_PARAMETERS_INCORRECT;
+   }
+   if(InpLotSize > 0.0 && InpRiskPercent <= 0.0)
+   {
+      // tidak fatal, risk percent diabaikan untuk fixed lot
+   }
+   if(InpMaxMarginPercent <= 0.0 || InpMaxMarginPercent > 100.0)
+   {
+      Print("INIT GAGAL: InpMaxMarginPercent harus di antara 0 dan 100.");
+      return INIT_PARAMETERS_INCORRECT;
+   }
+   if(InpDeviationPoints < 0)
+   {
+      Print("INIT GAGAL: InpDeviationPoints tidak boleh negatif.");
+      return INIT_PARAMETERS_INCORRECT;
+   }
+   if(InpSwingStrength < 1)
+   {
+      Print("INIT GAGAL: InpSwingStrength minimal 1.");
+      return INIT_PARAMETERS_INCORRECT;
+   }
+   if(InpStructureLookback < InpSwingStrength * 2 + 5)
+   {
+      Print("INIT GAGAL: InpStructureLookback terlalu kecil untuk InpSwingStrength.");
+      return INIT_PARAMETERS_INCORRECT;
+   }
+   if(InpOBLookback < 1 || InpFVGLookback < 2)
+   {
+      Print("INIT GAGAL: InpOBLookback minimal 1 dan InpFVGLookback minimal 2.");
+      return INIT_PARAMETERS_INCORRECT;
+   }
+   if(!InpUseOrderBlock && !InpUseFVG && InpSignalMode == MODE_SMC_POI_RETEST)
+   {
+      Print("INIT GAGAL: mode retest butuh minimal salah satu dari InpUseOrderBlock atau InpUseFVG.");
+      return INIT_PARAMETERS_INCORRECT;
+   }
+   if(InpSetupExpiryBars < 1)
+   {
+      Print("INIT GAGAL: InpSetupExpiryBars minimal 1.");
+      return INIT_PARAMETERS_INCORRECT;
+   }
+   if(InpSweepPivotBars < 1 || InpSweepLookback < 1)
+   {
+      Print("INIT GAGAL: InpSweepLookback dan InpSweepPivotBars minimal 1.");
+      return INIT_PARAMETERS_INCORRECT;
+   }
+   if(InpZoneTouchBufferPips < 0.0 || InpInvalidationBufferPips < 0.0)
+   {
+      Print("INIT GAGAL: buffer pips tidak boleh negatif.");
+      return INIT_PARAMETERS_INCORRECT;
+   }
+   if(InpMaxTradesPerDay < 1)
+   {
+      Print("INIT GAGAL: InpMaxTradesPerDay minimal 1.");
+      return INIT_PARAMETERS_INCORRECT;
+   }
+   if(InpCooldownBarsAfterLoss < 0)
+   {
+      Print("INIT GAGAL: InpCooldownBarsAfterLoss tidak boleh negatif.");
+      return INIT_PARAMETERS_INCORRECT;
+   }
+   if(InpMaxSpreadValue <= 0.0)
+   {
+      Print("INIT GAGAL: InpMaxSpreadValue harus > 0.");
+      return INIT_PARAMETERS_INCORRECT;
+   }
+   if(InpSessionStartHour < 0 || InpSessionStartHour > 23 ||
+      InpSessionEndHour < 0 || InpSessionEndHour > 23)
+   {
+      Print("INIT GAGAL: jam sesi harus 0-23.");
+      return INIT_PARAMETERS_INCORRECT;
+   }
+
+   // Ukuran pip: 5/3 digit = 10 point; 4/2 digit = 1 point.
+   if(InpPipSizeOverride > 0.0)
+      g_pip = InpPipSizeOverride;
+   else if(g_digits == 3 || g_digits == 5)
+      g_pip = g_point * 10.0;
+   else
+      g_pip = g_point;
+
+   if(g_pip <= 0.0)
+   {
+      Print("INIT GAGAL: ukuran pip tidak valid.");
+      return INIT_FAILED;
+   }
+
+   g_minLot  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   g_maxLot  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
+   g_lotStep = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+   if(g_lotStep <= 0.0)
+      g_lotStep = 0.01;
+   g_lotDigits = VolumeDigits(g_lotStep);
+
+   if(InpLotSize > 0.0)
+   {
+      double fixedNorm = FloorLot(InpLotSize);
+      if(fixedNorm < g_minLot - 1e-9 || fixedNorm > g_maxLot + 1e-9)
+      {
+         PrintFormat("INIT GAGAL: InpLotSize %.4f di luar rentang lot simbol (%.2f - %.2f, step %.4f).",
+                     InpLotSize, g_minLot, g_maxLot, g_lotStep);
+         return INIT_PARAMETERS_INCORRECT;
+      }
+      if(MathAbs(fixedNorm - InpLotSize) > 1e-9)
+      {
+         PrintFormat("PERHATIAN: InpLotSize %.4f dibulatkan ke bawah menjadi %.4f sesuai step lot %.4f simbol.",
+                     InpLotSize, fixedNorm, g_lotStep);
+      }
+   }
+
+   long stopLevelPts = SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL);
+   g_minStopDist = (double)MathMax(0, (int)stopLevelPts) * g_point;
+
+   // Peringatan (bukan error)
+   double curSpread = MathMax(0.0, SymbolInfoDouble(_Symbol, SYMBOL_ASK) - SymbolInfoDouble(_Symbol, SYMBOL_BID));
+   double reqTP     = TPInputDistance();
+   double reqSL     = SLInputDistance();
+   double minSLDist = g_minStopDist + g_point;
+   double minTPDist = curSpread + g_minStopDist + g_point;
+
+   if(reqSL < minSLDist - 1e-9 || reqTP < minTPDist - 1e-9)
+      PrintFormat("PERHATIAN: SL/TP diminta (%s / %s) lebih kecil dari jarak minimum broker saat ini (SL min %s, TP min %s termasuk spread). Saat entry level akan dinaikkan otomatis dan rasio bisa berubah.",
+                  DistanceText(reqSL), DistanceText(reqTP),
+                  DistanceText(minSLDist), DistanceText(minTPDist));
+   if(reqTP != reqSL)
+      PrintFormat("INFO: TP %s, SL %s. Rasio TP/SL = %.2f (SL %.2f x TP).",
+                  DistanceText(reqTP), DistanceText(reqSL), (reqSL > 0.0 ? reqTP / reqSL : 0.0),
+                  (reqTP > 0.0 ? reqSL / reqTP : 0.0));
+   if(InpSignalMode == MODE_SMC_EMA_FLOW)
+      PrintFormat("INFO: Mode SMC + EMA FLOW. Entry dicek tiap tick; EMA %d/%d/%d; wajib SMC bias=%s; maks 1 entry/bar=%s; tutup jika arah berbalik=%s.",
+                  InpEMAFast, InpEMASlow, InpEMATrend, (InpRequireSMCBias ? "YA" : "TIDAK"),
+                  (InpOneEntryPerBar ? "YA" : "TIDAK"), (InpCloseOnOpposite ? "YA" : "TIDAK"));
+   else
+      Print("INFO: Mode SMC POI RETEST (selektif): BOS/CHoCH -> OB/FVG -> retest + konfirmasi candle.");
+
+   if((ENUM_ACCOUNT_TRADE_MODE)AccountInfoInteger(ACCOUNT_TRADE_MODE) != ACCOUNT_TRADE_MODE_DEMO &&
+      (ENUM_ACCOUNT_TRADE_MODE)AccountInfoInteger(ACCOUNT_TRADE_MODE) != ACCOUNT_TRADE_MODE_CONTEST)
+      Print("INFO: Akun real terdeteksi. Uji dulu di akun demo/cent demo sebelum digunakan di dana nyata.");
+
+   // Log mode lot secara eksplisit agar mudah diverifikasi di tab Experts.
+   if(InpLotSize > 0.0)
+      PrintFormat("LOT AKTIF: tetap %.2f (InpLotSize=%.2f, auto risk nonaktif) | lot simbol min %.2f, max %.2f, step %.4f",
+                  InpLotSize, InpLotSize, g_minLot, g_maxLot, g_lotStep);
+   else
+      PrintFormat("LOT AKTIF: auto risiko %.2f%% balance | lot simbol min %.2f, max %.2f, step %.4f",
+                  InpRiskPercent, g_minLot, g_maxLot, g_lotStep);
+
+   PrintFormat("INIT OK v2.02: %s | %s | saldo %.2f %s | leverage 1:%d | pip %s | min stop %s | spread saat ini %s | TP %s | SL %s",
+               _Symbol, EnumToString(_Period), AccountInfoDouble(ACCOUNT_BALANCE),
+               AccountInfoString(ACCOUNT_CURRENCY),
+               (int)AccountInfoInteger(ACCOUNT_LEVERAGE), DoubleToString(g_pip, g_digits),
+               DistanceText(g_minStopDist), UnitValueText(SpreadInUnit(curSpread)),
+               DistanceText(reqTP), DistanceText(reqSL));
+
+   if(_Period != PERIOD_M1)
+      Print("INFO: EA membaca data M1 secara langsung; chart bukan M1 tidak mengubah sinyal.");
+   if(!InpUseSessionFilter)
+      Print("INFO: Filter sesi NONAKTIF; EA dapat entry kapan saja selama pasar buka dan filter hari aktif.");
+
+   // Handle EMA M1 (dipakai mode flow)
+   g_hEMAFast  = iMA(_Symbol, PERIOD_M1, InpEMAFast, 0, MODE_EMA, PRICE_CLOSE);
+   g_hEMASlow  = iMA(_Symbol, PERIOD_M1, InpEMASlow, 0, MODE_EMA, PRICE_CLOSE);
+   g_hEMATrend = iMA(_Symbol, PERIOD_M1, InpEMATrend, 0, MODE_EMA, PRICE_CLOSE);
+   if(g_hEMAFast == INVALID_HANDLE || g_hEMASlow == INVALID_HANDLE || g_hEMATrend == INVALID_HANDLE)
+   {
+      PrintFormat("INIT GAGAL: tidak bisa membuat handle EMA (error %d).", GetLastError());
+      return INIT_FAILED;
+   }
+
+   trade.SetExpertMagicNumber((ulong)InpMagic);
+   trade.SetDeviationInPoints((ulong)MathMax(0, InpDeviationPoints));
+   trade.SetTypeFillingBySymbol(_Symbol);
+
+   ResetSetup(g_buySetup);
+   ResetSetup(g_sellSetup);
+   ArraySetAsSeries(g_rates, true);
+
+   g_lastBarTime       = 0;
+   g_cooldownUntil     = 0;
+   g_lastEntryBar      = 0;
+   g_lastFailedEntryBar = 0;
+   g_trend             = 0;
+   g_hadPosition       = false;
+   g_trackedPositionId = 0;
+   g_dayStart          = StartOfDay(TimeCurrent());
+   g_tradesToday       = CountEntriesToday(g_dayStart);
+   g_emaF0             = 0.0;
+   g_emaF1             = 0.0;
+   g_emaS0             = 0.0;
+   g_emaS1             = 0.0;
+   g_emaT0             = 0.0;
+   g_flowDir           = 0;
+   g_emaReady          = false;
+
+   ulong ticket = 0;
+   int   pdir   = 0;
+   if(FindOpenPosition(ticket, pdir))
+   {
+      g_hadPosition       = true;
+      g_trackedPositionId = (ulong)PositionGetInteger(POSITION_IDENTIFIER);
+      PrintFormat("INFO: Posisi EA sudah terbuka (#%s, %s). Entry baru menunggu posisi ditutup.",
+                  IntegerToString((long)g_trackedPositionId), DirLabel(pdir));
+   }
+
+   g_lastNote = StringFormat("EA aktif. Entry hari ini: %d/%d. Menunggu data M1/EMA siap.",
+                             g_tradesToday, InpMaxTradesPerDay);
+   UpdatePanel();
+   return INIT_SUCCEEDED;
+}
+
+void OnDeinit(const int reason)
+{
+   Comment("");
+   if(g_hEMAFast != INVALID_HANDLE)
+      IndicatorRelease(g_hEMAFast);
+   if(g_hEMASlow != INVALID_HANDLE)
+      IndicatorRelease(g_hEMASlow);
+   if(g_hEMATrend != INVALID_HANDLE)
+      IndicatorRelease(g_hEMATrend);
+   PrintFormat("EA dihentikan (reason=%d).", reason);
+}
+
 void OnTick()
 {
-   if(!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED)) return;
+   datetime barTime = iTime(_Symbol, PERIOD_M1, 0);
+   if(barTime <= 0)
+      return;
 
-   datetime t = iTime(_Symbol, InpSignalTF, 0);
-   if(t > 0 && t != g_lastBarTime)
+   if(barTime != g_lastBarTime)
    {
-      g_lastBarTime = t;
+      g_lastBarTime = barTime;
       OnNewBar();
    }
-   if(InpShowComment) UpdateComment();
-   LogNewEntries();
 
-   datetime now = TimeCurrent();
-   if(InpShowTable && now != g_lastTableTime)
+   // Mode flow: sinyal dievaluasi pada setiap tick selama tidak ada posisi.
+   if(InpSignalMode == MODE_SMC_EMA_FLOW)
    {
-      g_lastTableTime = now;
-      DrawTable();
+      // Bila handle EMA baru siap di tengah bar, langsung pakai tanpa menunggu bar berikutnya.
+      if(!g_emaReady && ArraySize(g_rates) > 2)
+      {
+         g_emaReady = UpdateEMAValues();
+         if(g_emaReady)
+            g_flowDir = GetFlowDirection();
+      }
+      TryFlowEntry();
    }
 }
 //+------------------------------------------------------------------+
