@@ -1,476 +1,756 @@
-#property copyright "Robot V10"
-#property version   "1.20"
-#property description "Robot V10 - jebakan 2 arah saat konsolidasi, TP breakout 3.50 harga, hedge 2x lot saat melawan 1.20, TP hedge 6.20 (XAUUSD M1, lot 0.01, hedge 0.02)"
+//+------------------------------------------------------------------+
+//|                                            ALPER_PRO_v2_13.mq5   |
+//|  Panel dashboard + auto trade untuk MetaTrader 5                 |
+//|  Tampilan panel mengikuti screenshot ALPER PRO v2.13             |
+//+------------------------------------------------------------------+
+#property copyright "ALPER PRO v2.13"
+#property version   "2.13"
+#property description "ALPER PRO v2.13 - dashboard panel dan auto trade"
 
 #include <Trade\Trade.mqh>
 
-//--- Input ---------------------------------------------------------
-input group "=== Umum ==="
-input long   InpMagic             = 100010; // Magic number
-input int    InpSlippagePoints    = 30;     // Slippage / deviation (points)
-input int    InpMaxSpreadPoints   = 60;     // Spread maksimum saat scan (points), 0 = tanpa batas
+//--- mode kerja EA (ditampilkan di panel POSITION)
+enum ENUM_ALPER_MODE
+{
+   ALPER_WAITING_ENTRY = 0,   // WAITING ENTRY
+   ALPER_AUTO          = 1    // AUTO TRADE
+};
 
-input group "=== 1. Initial: pindai konsolidasi & jebakan 2 arah ==="
-input int    InpConsolBars        = 8;      // Jumlah candle M1 untuk deteksi konsolidasi
-input int    InpMaxRangePoints    = 300;    // Lebar maksimum konsolidasi (points)
-input int    InpTrapOffsetPoints  = 200;    // Jarak Buy Stop / Sell Stop dari harga tengah (points)
-input double InpBaseLot           = 0.01;   // Lot dasar (Buy Stop = Sell Stop = 0.01)
-input int    InpTrapExpiryMinutes = 60;     // Jebakan kedaluwarsa bila tak tersentuh (menit)
-input int    InpCooldownBars      = 3;      // Jeda (candle) setelah basket selesai sebelum scan lagi
+//--- input identitas panel
+input int               InpMagic           = 12345;              // Magic number (terlihat di Scope)
+input ENUM_ALPER_MODE   InpMode            = ALPER_AUTO;         // Mode trading (AUTO = aktif entry)
+input string            InpMoneyLabel      = "USC (CENT)";       // Label uang di Scope
+input string            InpLicenseName     = "MAGIUS";           // Nama lisensi (footer)
+input string            InpLicenseStatus   = "ACTIVE";           // Status lisensi (footer)
+input string            InpAccountStatus   = "EXPIRY";           // Status akun (footer)
+input double            InpInitialUSD      = 100.0;              // Modal awal (USD)
+input double            InpRateIDR         = 17604.0;            // Kurs USD ke IDR
 
-input group "=== 2. Skenario 1: Breakout kejar profit ==="
-input double InpBreakoutTPPrice   = 3.50;   // TP breakout: jarak harga dari entry (contoh video: 3.50)
+//--- input panel
+input int               InpPanelX          = 10;                 // Posisi panel X (pixel)
+input int               InpPanelY          = 10;                 // Posisi panel Y (pixel)
+input int               InpPanelW          = 700;                // Lebar panel (pixel)
 
-input group "=== 3-4. Skenario 2: Hedging Fixed Zone ==="
-input double InpHedgeTriggerPrice = 1.20;   // Hedge aktif saat harga melawan entry sejauh ini (contoh video: 1.20)
-input double InpHedgeMultiplier   = 2.0;    // Pengali lot hedge (2.0 = 0.02 lot)
-input double InpNetProfitPrice    = 5.00;   // Target profit bersih: jarak harga yang dicari lot kejar (contoh video: 5.00)
-input bool   InpCloseAtZoneTop    = true;   // Tutup basket bila harga balik ke harga entry breakout (batas zona)
+//--- input auto trade
+input double            InpLot             = 0.01;               // Lot awal
+input double            InpLotMult         = 1.0;                // Pengali lot per layer
+input int               InpMaxLayers       = 50;                 // Maksimal layer
+input double            InpTpBasketUSD     = 0.01;               // TP basket (USD)
+input double            InpBasketSLUSD     = 0.0;                // SL basket (USD, 0 = OFF)
+input int               InpLayerStepPoints = 200;                // Jarak layer (point)
+input ENUM_TIMEFRAMES   InpSignalTF        = PERIOD_M15;         // Timeframe sinyal
+input int               InpEmaFast         = 20;                 // EMA cepat
+input int               InpEmaSlow         = 50;                 // EMA lambat
+input bool              InpNewsFilter      = false;              // Filter berita (ON/OFF)
+input int               InpNewsMinutes     = 30;                 // Menit blokir sekitar berita
+input bool              InpSessionFilter   = false;              // Filter jam sesi (ON/OFF)
+input int               InpSessStartGMT    = 0;                  // Jam mulai sesi (GMT)
+input int               InpSessEndGMT      = 23;                 // Jam selesai sesi (GMT)
+input double            InpDDWarnPct       = 10.0;               // DD (%) status WARNING
+input double            InpDDDangerPct     = 20.0;               // DD (%) status DANGER
 
-//--- Peran order dibedakan lewat magic number (aman saat EA restart)
-#define  ROLE_BRK    1
-#define  ROLE_HOLD   2
-#define  ROLE_CHASE  3
-#define  ROLE_TRAP   4
+//--- prefix object panel di chart
+#define PFX          "ALPER_"
 
+//--- warna panel
+#define CLR_TITLEBG  C'10,22,38'
+#define CLR_BG       C'16,34,54'
+#define CLR_HDR      C'22,70,106'
+#define CLR_BRD      C'40,92,134'
+#define CLR_HEAD     C'41,182,246'
+#define CLR_LBL      C'138,162,186'
+#define CLR_TXT      C'235,242,250'
+#define CLR_GREEN    C'0,230,118'
+#define CLR_RED      C'255,82,82'
+#define CLR_GOLD     C'255,193,7'
+#define CLR_FOOT     C'0,230,118'
+
+//--- variabel global
 CTrade   trade;
-double   g_valuePerPricePerLot = 0.0;  // uang (mata uang akun) per 1.0 gerak harga per 1.0 lot
-datetime g_lastBar    = 0;
-datetime g_cooldownTo = 0;
+int      gX = 10;
+int      gY = 10;
+int      gW = 700;
+double   gPeak = 0.0;        // puncak equity (USC)
+double   gMaxDD = 0.0;       // max drawdown tercatat (USC)
+double   gMaxDDPct = 0.0;    // max drawdown tercatat (%)
+int      gHf = INVALID_HANDLE;
+int      gHs = INVALID_HANDLE;
+datetime gLastBar = 0;
 
 //+------------------------------------------------------------------+
-//| Helper                                                           |
+//| Fungsi format angka gaya Indonesia: 13.474,00                    |
 //+------------------------------------------------------------------+
-ulong MagicOf(int role) { return (ulong)InpMagic + (ulong)role; }
+string Fmt(double v,int dec)
+{
+   bool neg=(v<0);
+   if(neg) v=-v;
+   string s=DoubleToString(v,dec);
+   int p=StringFind(s,".");
+   string ip=(p<0)?s:StringSubstr(s,0,p);
+   string fp=(p<0)?"":StringSubstr(s,p+1);
+   string out="";
+   int n=StringLen(ip);
+   for(int i=0;i<n;i++)
+   {
+      out+=StringSubstr(ip,i,1);
+      int rem=n-1-i;
+      if(rem>0 && rem%3==0) out+=".";
+   }
+   if(dec>0) out+=","+fp;
+   if(neg) out="-"+out;
+   return out;
+}
 
-double NormalizePrice(double p) { return NormalizeDouble(p, _Digits); }
+//+------------------------------------------------------------------+
+//| Konversi mata uang akun ke USC (cent)                            |
+//+------------------------------------------------------------------+
+double AcctToUSC(double v)
+{
+   string cur=AccountInfoString(ACCOUNT_CURRENCY);
+   if(StringFind(cur,"USC")>=0) return v;
+   if(cur=="USD") return v*100.0;
+   return v;
+}
 
+double UsdToUSC(double usd)
+{
+   return usd*100.0;
+}
+
+double UsdToAcct(double usd)
+{
+   string cur=AccountInfoString(ACCOUNT_CURRENCY);
+   if(StringFind(cur,"USC")>=0) return usd*100.0;
+   if(cur=="USD") return usd;
+   return usd;
+}
+
+string ShortCur()
+{
+   int sp=StringFind(InpMoneyLabel," ");
+   if(sp>0) return StringSubstr(InpMoneyLabel,0,sp);
+   return InpMoneyLabel;
+}
+
+// "212,00 USC ($2.12) / Rp37.320"
+string MoneyFull(double usc)
+{
+   double usd=usc/100.0;
+   return Fmt(usc,2)+" "+ShortCur()+" ($"+Fmt(usd,2)+") / Rp"+Fmt(usd*InpRateIDR,0);
+}
+
+// "13.474,00 USC ($134.74)"
+string MoneyShort(double usc)
+{
+   double usd=usc/100.0;
+   return Fmt(usc,2)+" "+ShortCur()+" ($"+Fmt(usd,2)+")";
+}
+
+color SgnColor(double v)
+{
+   if(v<-0.0000001) return CLR_RED;
+   return CLR_GREEN;
+}
+
+//+------------------------------------------------------------------+
+//| Gambar kotak panel                                               |
+//+------------------------------------------------------------------+
+void ObjRect(string name,int x,int y,int w,int h,color bg,color brd)
+{
+   name=PFX+name;
+   if(ObjectFind(0,name)<0)
+   {
+      ObjectCreate(0,name,OBJ_RECTANGLE_LABEL,0,0,0);
+      ObjectSetInteger(0,name,OBJPROP_CORNER,CORNER_LEFT_UPPER);
+      ObjectSetInteger(0,name,OBJPROP_BORDER_TYPE,BORDER_FLAT);
+      ObjectSetInteger(0,name,OBJPROP_SELECTABLE,false);
+      ObjectSetInteger(0,name,OBJPROP_HIDDEN,true);
+      ObjectSetInteger(0,name,OBJPROP_BACK,false);
+      ObjectSetInteger(0,name,OBJPROP_ZORDER,0);
+   }
+   ObjectSetInteger(0,name,OBJPROP_XDISTANCE,x);
+   ObjectSetInteger(0,name,OBJPROP_YDISTANCE,y);
+   ObjectSetInteger(0,name,OBJPROP_XSIZE,w);
+   ObjectSetInteger(0,name,OBJPROP_YSIZE,h);
+   ObjectSetInteger(0,name,OBJPROP_BGCOLOR,bg);
+   ObjectSetInteger(0,name,OBJPROP_COLOR,brd);
+}
+
+//+------------------------------------------------------------------+
+//| Gambar teks panel                                                |
+//+------------------------------------------------------------------+
+void ObjText(string name,string txt,int x,int y,color clr,int sz)
+{
+   name=PFX+name;
+   if(ObjectFind(0,name)<0)
+   {
+      ObjectCreate(0,name,OBJ_LABEL,0,0,0);
+      ObjectSetInteger(0,name,OBJPROP_CORNER,CORNER_LEFT_UPPER);
+      ObjectSetInteger(0,name,OBJPROP_ANCHOR,ANCHOR_LEFT_UPPER);
+      ObjectSetString(0,name,OBJPROP_FONT,"Consolas");
+      ObjectSetInteger(0,name,OBJPROP_SELECTABLE,false);
+      ObjectSetInteger(0,name,OBJPROP_HIDDEN,true);
+      ObjectSetInteger(0,name,OBJPROP_BACK,false);
+      ObjectSetInteger(0,name,OBJPROP_ZORDER,1);
+   }
+   ObjectSetInteger(0,name,OBJPROP_XDISTANCE,x);
+   ObjectSetInteger(0,name,OBJPROP_YDISTANCE,y);
+   ObjectSetInteger(0,name,OBJPROP_FONTSIZE,sz);
+   ObjectSetInteger(0,name,OBJPROP_COLOR,clr);
+   ObjectSetString(0,name,OBJPROP_TEXT,txt);
+}
+
+//+------------------------------------------------------------------+
+//| Baris label + value dalam satu kolom                             |
+//+------------------------------------------------------------------+
+void LV(string key,int x,int y,string label,string value,color vclr,int labelW)
+{
+   ObjText(key+"_l",label,x,y,CLR_LBL,8);
+   ObjText(key+"_v",value,x+labelW,y,vclr,8);
+}
+
+//+------------------------------------------------------------------+
+//| Band judul seksi + badan seksi                                   |
+//+------------------------------------------------------------------+
+void Band(string key,int y,int bodyH,string title)
+{
+   ObjRect(key+"_h",gX,y,gW,22,CLR_HDR,CLR_BRD);
+   ObjText(key+"_ht",title,gX+10,y+4,CLR_HEAD,9);
+   ObjRect(key+"_b",gX,y+22,gW,bodyH,CLR_BG,CLR_BRD);
+}
+
+//+------------------------------------------------------------------+
+//| Tanggal awal hari (00:00:00)                                     |
+//+------------------------------------------------------------------+
+datetime DayStart(datetime t)
+{
+   MqlDateTime dt;
+   TimeToStruct(t,dt);
+   dt.hour=0;
+   dt.min=0;
+   dt.sec=0;
+   return StructToTime(dt);
+}
+
+//+------------------------------------------------------------------+
+//| Jumlah profit realized pada rentang tanggal (USC)                |
+//+------------------------------------------------------------------+
+double RangeProfitUSC(datetime from,datetime to)
+{
+   if(!HistorySelect(from,to)) return 0.0;
+   int n=HistoryDealsTotal();
+   double sum=0.0;
+   for(int i=0;i<n;i++)
+   {
+      ulong tk=HistoryDealGetTicket(i);
+      if(tk==0) continue;
+      if((long)HistoryDealGetInteger(tk,DEAL_MAGIC)!=InpMagic) continue;
+      if(HistoryDealGetString(tk,DEAL_SYMBOL)!=_Symbol) continue;
+      if((long)HistoryDealGetInteger(tk,DEAL_TYPE)==DEAL_TYPE_BALANCE) continue;
+      sum+=HistoryDealGetDouble(tk,DEAL_PROFIT)
+          +HistoryDealGetDouble(tk,DEAL_COMMISSION)
+          +HistoryDealGetDouble(tk,DEAL_SWAP);
+   }
+   return AcctToUSC(sum);
+}
+
+//+------------------------------------------------------------------+
+//| Total deposit dan withdrawal pada rentang tanggal (USC)          |
+//+------------------------------------------------------------------+
+void RangeCashflow(datetime from,datetime to,double &depo,double &wd)
+{
+   depo=0.0;
+   wd=0.0;
+   if(!HistorySelect(from,to)) return;
+   int n=HistoryDealsTotal();
+   for(int i=0;i<n;i++)
+   {
+      ulong tk=HistoryDealGetTicket(i);
+      if(tk==0) continue;
+      if((long)HistoryDealGetInteger(tk,DEAL_TYPE)!=DEAL_TYPE_BALANCE) continue;
+      double p=HistoryDealGetDouble(tk,DEAL_PROFIT);
+      if(p>=0) depo+=AcctToUSC(p);
+      else wd+=AcctToUSC(-p);
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Ringkasan posisi EA pada simbol ini                              |
+//+------------------------------------------------------------------+
+void PosSummary(int &buys,int &sells,double &buyLots,double &sellLots,double &floatingAcct)
+{
+   buys=0;
+   sells=0;
+   buyLots=0.0;
+   sellLots=0.0;
+   floatingAcct=0.0;
+   for(int i=0;i<PositionsTotal();i++)
+   {
+      ulong tk=PositionGetTicket(i);
+      if(tk==0) continue;
+      if(PositionGetString(POSITION_SYMBOL)!=_Symbol) continue;
+      if((long)PositionGetInteger(POSITION_MAGIC)!=InpMagic) continue;
+      long type=PositionGetInteger(POSITION_TYPE);
+      double vol=PositionGetDouble(POSITION_VOLUME);
+      floatingAcct+=PositionGetDouble(POSITION_PROFIT)+PositionGetDouble(POSITION_SWAP);
+      if(type==POSITION_TYPE_BUY)
+      {
+         buys++;
+         buyLots+=vol;
+      }
+      else
+      {
+         sells++;
+         sellLots+=vol;
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Simpan / muat state drawdown (agar tidak reset saat restart)     |
+//+------------------------------------------------------------------+
+string StateName(string suffix)
+{
+   return "ALPER_"+IntegerToString(InpMagic)+"_"+_Symbol+"_"+suffix;
+}
+
+void SaveState()
+{
+   GlobalVariableSet(StateName("PEAK"),gPeak);
+   GlobalVariableSet(StateName("MAXDD"),gMaxDD);
+   GlobalVariableSet(StateName("MAXDDPCT"),gMaxDDPct);
+}
+
+void LoadState()
+{
+   gPeak=GlobalVariableCheck(StateName("PEAK"))?GlobalVariableGet(StateName("PEAK")):0.0;
+   gMaxDD=GlobalVariableCheck(StateName("MAXDD"))?GlobalVariableGet(StateName("MAXDD")):0.0;
+   gMaxDDPct=GlobalVariableCheck(StateName("MAXDDPCT"))?GlobalVariableGet(StateName("MAXDDPCT")):0.0;
+   if(gPeak<=0) gPeak=AcctToUSC(AccountInfoDouble(ACCOUNT_EQUITY));
+}
+
+void UpdatePeakDD()
+{
+   double eq=AcctToUSC(AccountInfoDouble(ACCOUNT_EQUITY));
+   if(eq>gPeak) gPeak=eq;
+   if(gPeak>0)
+   {
+      double dd=gPeak-eq;
+      if(dd>gMaxDD)
+      {
+         gMaxDD=dd;
+         gMaxDDPct=dd/gPeak*100.0;
+      }
+   }
+   SaveState();
+}
+
+//+------------------------------------------------------------------+
+//| Status risiko                                                    |
+//+------------------------------------------------------------------+
+string RiskText(double ddPct,color &clr)
+{
+   clr=CLR_GREEN;
+   if(ddPct>=InpDDDangerPct)
+   {
+      clr=CLR_RED;
+      return "DANGER";
+   }
+   if(ddPct>=InpDDWarnPct)
+   {
+      clr=CLR_GOLD;
+      return "WARNING";
+   }
+   return "SAFE";
+}
+
+//+------------------------------------------------------------------+
+//| Jam GMT sekarang (fraksi jam)                                    |
+//+------------------------------------------------------------------+
+double GmtHourNow()
+{
+   datetime srv=TimeTradeServer();
+   long diff=(long)srv-(long)TimeGMT();
+   double offH=MathRound((diff/3600.0)*4.0)/4.0;
+   MqlDateTime st;
+   TimeToStruct(srv,st);
+   double h=st.hour+st.min/60.0-offH;
+   while(h<0) h+=24.0;
+   while(h>=24.0) h-=24.0;
+   return h;
+}
+
+//+------------------------------------------------------------------+
+//| Teks Market Session di panel                                     |
+//+------------------------------------------------------------------+
+string SessionText()
+{
+   datetime srv=TimeTradeServer();
+   long diff=(long)srv-(long)TimeGMT();
+   double offH=MathRound((diff/3600.0)*4.0)/4.0;
+   MqlDateTime st;
+   TimeToStruct(srv,st);
+   double gmtH=st.hour+st.min/60.0-offH;
+   while(gmtH<0) gmtH+=24.0;
+   while(gmtH>=24.0) gmtH-=24.0;
+   string sess;
+   if(st.day_of_week==0 || st.day_of_week==6) sess="MARKET CLOSED";
+   else if(gmtH<8) sess="ASIA/TOKYO";
+   else if(gmtH<13) sess="LONDON";
+   else if(gmtH<17) sess="LONDON/NEW YORK";
+   else if(gmtH<22) sess="NEW YORK";
+   else sess="SYDNEY";
+   string sgn=(offH>=0)?"+":"-";
+   string offTxt=StringFormat("GMT%s%.2f",sgn,MathAbs(offH));
+   return sess+" | Server "+TimeToString(srv,TIME_MINUTES)+" "+offTxt+" | Jadwal 24/5";
+}
+
+//+------------------------------------------------------------------+
+//| Gambar ulang seluruh isi panel                                   |
+//+------------------------------------------------------------------+
+void RefreshPanel()
+{
+   //==== data ====
+   double balance=AcctToUSC(AccountInfoDouble(ACCOUNT_BALANCE));
+   double equity =AcctToUSC(AccountInfoDouble(ACCOUNT_EQUITY));
+   double freeMgn=AcctToUSC(AccountInfoDouble(ACCOUNT_MARGIN_FREE));
+   double mlevel =AccountInfoDouble(ACCOUNT_MARGIN_LEVEL);
+   long   lev    =AccountInfoInteger(ACCOUNT_LEVERAGE);
+
+   int buys=0,sells=0;
+   double buyLots=0.0,sellLots=0.0,floatingAcct=0.0;
+   PosSummary(buys,sells,buyLots,sellLots,floatingAcct);
+   double floating=AcctToUSC(floatingAcct);
+   int layers=buys+sells;
+
+   datetime now=TimeCurrent();
+   datetime todayStart=DayStart(now);
+   double realizedToday=RangeProfitUSC(todayStart,todayStart+86400);
+   double yesterdayP=RangeProfitUSC(todayStart-86400,todayStart-1);
+   double netToday=realizedToday+floating;
+
+   double curDD=(gPeak>equity)?gPeak-equity:0.0;
+   double curDDPct=(gPeak>0)?curDD/gPeak*100.0:0.0;
+
+   MqlDateTime dt;
+   TimeToStruct(now,dt);
+   int sinceMon=(dt.day_of_week==0)?6:dt.day_of_week-1;
+   datetime weekStart=todayStart-sinceMon*86400;
+   double weekP=RangeProfitUSC(weekStart,todayStart+86400);
+   double lastWeekP=RangeProfitUSC(weekStart-7*86400,weekStart-1);
+
+   double depo=0.0,wd=0.0;
+   RangeCashflow(0,now+86400,depo,wd);
+   double modal=UsdToUSC(InpInitialUSD);
+   if(depo<=0.0 && wd<=0.0) depo=modal;
+   double profitEA=balance-depo+wd;
+
+   //==== layout ====
+   int x=gX;
+   int y=gY;
+   int xL=gX+12;
+   int xC=gX+168;
+   int xR=gX+350;
+
+   //--- judul
+   ObjRect("ttl_bg",x,y,gW,46,CLR_TITLEBG,CLR_BRD);
+   ObjText("ttl_t","ALPER PRO v2.13",x+10,y+5,CLR_GOLD,12);
+   ObjText("ttl_v","v2.13",x+gW-80,y+9,CLR_LBL,8);
+   ObjText("ttl_s","Scope "+_Symbol+" + MAGIC | Money: "+InpMoneyLabel+" | "+_Symbol+" #"+IntegerToString(InpMagic),x+10,y+26,CLR_LBL,8);
+   y+=46+6;
+
+   //--- ACCOUNT
+   Band("acc",y,46,"ACCOUNT");
+   int by=y+22;
+   ObjText("acc_l1","Balance",xL,by+4,CLR_LBL,8);
+   ObjText("acc_l2","Equity",xR,by+4,CLR_LBL,8);
+   ObjText("acc_v1",MoneyFull(balance),xL,by+22,CLR_TXT,8);
+   ObjText("acc_v2",MoneyFull(equity),xR,by+22,CLR_TXT,8);
+   y+=22+46+6;
+
+   //--- TODAY PERFORMANCE
+   Band("tdy",y,84,"TODAY PERFORMANCE");
+   by=y+22;
+   ObjText("tdy_l1","Realized Today",xL,by+4,CLR_LBL,7);
+   ObjText("tdy_v1",MoneyFull(realizedToday),xL,by+16,SgnColor(realizedToday),11);
+   LV("tdy_fl",xL,by+44,"Floating",MoneyFull(floating),SgnColor(floating),90);
+   LV("tdy_nt",xL,by+62,"Net Today",MoneyFull(netToday),SgnColor(netToday),90);
+   LV("tdy_dd",xR,by+6,"Current DD",MoneyFull(curDD)+" ("+Fmt(curDDPct,2)+"%)",CLR_GREEN,100);
+   LV("tdy_md",xR,by+23,"Max DD Record",MoneyFull(gMaxDD)+" ("+Fmt(gMaxDDPct,2)+"%)",CLR_GREEN,100);
+   LV("tdy_yd",xR,by+40,"Yesterday",MoneyFull(yesterdayP),SgnColor(yesterdayP),100);
+   color rclr;
+   string rtxt=RiskText(curDDPct,rclr);
+   LV("tdy_rs",xR,by+57,"Risk Status",rtxt,rclr,100);
+   y+=22+84+6;
+
+   //--- REKAP 7 HARI
+   Band("rkp",y,132,"REKAP 7 HARI");
+   by=y+22;
+   for(int i=0;i<7;i++)
+   {
+      datetime d=todayStart-i*86400;
+      double p=RangeProfitUSC(d,d+86400);
+      string nm;
+      if(i==0) nm="hari ini";
+      else if(i==1) nm="kemarin";
+      else nm="-"+IntegerToString(i)+" hari";
+      int ry=by+5+i*17;
+      ObjText("rk_n"+IntegerToString(i),nm,xL,ry,CLR_LBL,8);
+      ObjText("rk_d"+IntegerToString(i),TimeToString(d,TIME_DATE),xL+58,ry,CLR_LBL,8);
+      ObjText("rk_p"+IntegerToString(i),"P "+MoneyFull(p),xL+126,ry,SgnColor(p),8);
+   }
+   LV("rk_w1",xR,by+5,"Minggu ini",MoneyFull(weekP),SgnColor(weekP),92);
+   LV("rk_w2",xR,by+22,"Minggu lalu",MoneyFull(lastWeekP),SgnColor(lastWeekP),92);
+   ObjText("rk_cf","ACCOUNT CASHFLOW",xR,by+45,CLR_TXT,8);
+   LV("rk_c1",xR,by+62,"Modal awal",MoneyFull(modal),CLR_TXT,92);
+   LV("rk_c2",xR,by+79,"Total depo",MoneyFull(depo),CLR_TXT,92);
+   LV("rk_c3",xR,by+96,"Withdrawal",MoneyFull(wd),CLR_TXT,92);
+   LV("rk_c4",xR,by+113,"Profit EA",MoneyFull(profitEA),CLR_TXT,92);
+   y+=22+132+6;
+
+   //--- POSITION, EXPOSURE & MARGIN
+   Band("pos",y,78,"POSITION, EXPOSURE & MARGIN");
+   by=y+22;
+   LV("ps_buy",xL,by+5,"BUY",IntegerToString(buys)+" posisi / "+Fmt(buyLots,2)+" lot",CLR_TXT,50);
+   LV("ps_sel",xL,by+22,"SELL",IntegerToString(sells)+" posisi / "+Fmt(sellLots,2)+" lot",CLR_TXT,50);
+   LV("ps_lay",xL,by+39,"Layer",IntegerToString(layers)+" / "+IntegerToString(InpMaxLayers),CLR_TXT,50);
+   string modeTxt="WAITING ENTRY";
+   if(InpMode==ALPER_AUTO && layers>0) modeTxt="AUTO TRADE";
+   LV("ps_mod",xC,by+5,"Mode",modeTxt,CLR_TXT,84);
+   LV("ps_tp",xC,by+22,"TP Basket",MoneyShort(UsdToUSC(InpTpBasketUSD)),CLR_TXT,84);
+   LV("ps_nf",xC,by+39,"News Filter",InpNewsFilter?"ON":"OFF",CLR_TXT,84);
+   LV("ps_fm",xR,by+5,"Free Margin",MoneyShort(freeMgn),CLR_TXT,95);
+   LV("ps_ml",xR,by+22,"Margin Level",Fmt(mlevel,2)+"%",CLR_GREEN,95);
+   LV("ps_lv",xR,by+39,"Leverage","1:"+IntegerToString(lev),CLR_TXT,95);
+   ObjText("ps_ms","Market Session: "+SessionText(),xL,by+56,CLR_LBL,8);
+   y+=22+78+6;
+
+   //--- footer status
+   ObjRect("ftr_bg",x,y,gW,24,CLR_TITLEBG,CLR_BRD);
+   ObjText("ftr_t",InpLicenseName+": ACTIVE | LICENSE: "+InpLicenseStatus+" | ACCOUNT: "+InpAccountStatus,x+10,y+5,CLR_FOOT,8);
+
+   ChartRedraw();
+}
+
+//+------------------------------------------------------------------+
+//| Normalisasi volume lot                                           |
+//+------------------------------------------------------------------+
 double NormalizeLot(double lot)
 {
-   double step = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
-   double mn   = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
-   double mx   = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
-   if(step > 0.0) lot = MathFloor(lot / step + 0.0000001) * step;
-   lot = MathMax(mn, MathMin(mx, lot));
-   return NormalizeDouble(lot, 2);
+   double mn=SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_MIN);
+   double mx=SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_MAX);
+   double st=SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_STEP);
+   if(st<=0) st=0.01;
+   lot=MathFloor(lot/st)*st;
+   if(lot<mn) lot=mn;
+   if(lot>mx) lot=mx;
+   return NormalizeDouble(lot,2);
 }
 
-// Uang per 1.0 perubahan harga, untuk 1.0 lot
-double CalcValuePerPricePerLot()
+//+------------------------------------------------------------------+
+//| Sinyal entry: arah tren EMA cepat vs EMA lambat (bar tertutup)  |
+//+------------------------------------------------------------------+
+int Signal()
 {
-   double tv = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE_PROFIT);
-   double ts = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
-   if(tv <= 0.0 || ts <= 0.0) return 0.0;
-   return tv / ts;
-}
-
-// Uang (mata uang akun) untuk sejumlah jarak harga pada lot tertentu
-double PriceToMoney(double priceDist, double lots)
-{
-   return priceDist * g_valuePerPricePerLot * lots;
-}
-
-bool HedgingAccount()
-{
-   return ((ENUM_ACCOUNT_MARGIN_MODE)AccountInfoInteger(ACCOUNT_MARGIN_MODE) == ACCOUNT_MARGIN_MODE_RETAIL_HEDGING);
-}
-
-int SpreadPoints()
-{
-   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
-   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
-   if(_Point <= 0.0) return 0;
-   return (int)MathRound((ask - bid) / _Point);
-}
-
-ulong FindPos(int role)
-{
-   ulong magic = MagicOf(role);
-   for(int i = PositionsTotal() - 1; i >= 0; i--)
-   {
-      ulong ticket = PositionGetTicket(i);
-      if(ticket == 0) continue;
-      if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
-      if((ulong)PositionGetInteger(POSITION_MAGIC) != magic) continue;
-      return ticket;
-   }
+   if(gHf==INVALID_HANDLE || gHs==INVALID_HANDLE) return 0;
+   double f[1],s[1];
+   if(CopyBuffer(gHf,0,1,1,f)<1) return 0;
+   if(CopyBuffer(gHs,0,1,1,s)<1) return 0;
+   if(f[0]>s[0]) return 1;
+   if(f[0]<s[0]) return -1;
    return 0;
 }
 
-bool HasTrap()
+//+------------------------------------------------------------------+
+//| Tutup semua posisi EA pada simbol ini                            |
+//+------------------------------------------------------------------+
+void CloseAll()
 {
-   ulong magic = MagicOf(ROLE_TRAP);
-   for(int i = OrdersTotal() - 1; i >= 0; i--)
+   for(int i=PositionsTotal()-1;i>=0;i--)
    {
-      ulong ticket = OrderGetTicket(i);
-      if(ticket == 0) continue;
-      if(OrderGetString(ORDER_SYMBOL) != _Symbol) continue;
-      if((ulong)OrderGetInteger(ORDER_MAGIC) == magic) return true;
+      ulong tk=PositionGetTicket(i);
+      if(tk==0) continue;
+      if(PositionGetString(POSITION_SYMBOL)!=_Symbol) continue;
+      if((long)PositionGetInteger(POSITION_MAGIC)!=InpMagic) continue;
+      trade.PositionClose(tk);
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Tambah layer bila harga bergerak melawan arah posisi             |
+//+------------------------------------------------------------------+
+void TryLayer(int dir)
+{
+   int buys=0,sells=0;
+   double bl=0.0,sl=0.0,fl=0.0;
+   PosSummary(buys,sells,bl,sl,fl);
+   int count=(dir==0)?buys:sells;
+   if(count<=0 || count>=InpMaxLayers) return;
+
+   double ask=SymbolInfoDouble(_Symbol,SYMBOL_ASK);
+   double bid=SymbolInfoDouble(_Symbol,SYMBOL_BID);
+   double ext=0.0;
+   for(int i=0;i<PositionsTotal();i++)
+   {
+      ulong tk=PositionGetTicket(i);
+      if(tk==0) continue;
+      if(PositionGetString(POSITION_SYMBOL)!=_Symbol) continue;
+      if((long)PositionGetInteger(POSITION_MAGIC)!=InpMagic) continue;
+      long t=PositionGetInteger(POSITION_TYPE);
+      double op=PositionGetDouble(POSITION_PRICE_OPEN);
+      if(dir==0 && t==POSITION_TYPE_BUY)
+      {
+         if(ext==0.0 || op<ext) ext=op;
+      }
+      if(dir==1 && t==POSITION_TYPE_SELL)
+      {
+         if(ext==0.0 || op>ext) ext=op;
+      }
+   }
+   if(ext<=0.0) return;
+
+   double step=InpLayerStepPoints*_Point;
+   double lot=NormalizeLot(InpLot*MathPow(InpLotMult,count));
+   string cmt="ALPER L"+IntegerToString(count+1);
+   if(dir==0 && ask<=ext-step) trade.Buy(lot,_Symbol,0,0,0,cmt);
+   if(dir==1 && bid>=ext+step) trade.Sell(lot,_Symbol,0,0,0,cmt);
+}
+
+//+------------------------------------------------------------------+
+//| Filter jam sesi                                                  |
+//+------------------------------------------------------------------+
+bool SessionOK()
+{
+   if(!InpSessionFilter) return true;
+   MqlDateTime g;
+   TimeToStruct(TimeGMT(),g);
+   if(g.day_of_week==0 || g.day_of_week==6) return false;
+   double h=GmtHourNow();
+   if(InpSessStartGMT<=InpSessEndGMT) return (h>=InpSessStartGMT && h<InpSessEndGMT);
+   return (h>=InpSessStartGMT || h<InpSessEndGMT);
+}
+
+//+------------------------------------------------------------------+
+//| Filter berita (kalender ekonomi MT5)                             |
+//+------------------------------------------------------------------+
+string SymbolBaseCurrency()
+{
+   if(StringLen(_Symbol)>=6) return StringSubstr(_Symbol,3,3);
+   return "USD";
+}
+
+bool NewsBlocked()
+{
+   if(!InpNewsFilter) return false;
+   datetime now=TimeTradeServer();
+   MqlCalendarValue vals[];
+   int n=CalendarValueHistory(vals,now-InpNewsMinutes*60,now+InpNewsMinutes*60,NULL,SymbolBaseCurrency());
+   if(n<=0) return false;
+   for(int i=0;i<n;i++)
+   {
+      MqlCalendarEvent ev;
+      if(!CalendarEventById(vals[i].event_id,ev)) continue;
+      if(ev.importance!=CALENDAR_IMPORTANCE_HIGH) continue;
+      return true;
    }
    return false;
 }
 
-void DeleteTraps()
+//+------------------------------------------------------------------+
+//| Mesin auto trade                                                 |
+//+------------------------------------------------------------------+
+void Manage()
 {
-   ulong magic = MagicOf(ROLE_TRAP);
-   for(int i = OrdersTotal() - 1; i >= 0; i--)
+   int buys=0,sells=0;
+   double bl=0.0,sl=0.0,fl=0.0;
+   PosSummary(buys,sells,bl,sl,fl);
+   int total=buys+sells;
+
+   //--- TP basket
+   double tpTarget=UsdToAcct(InpTpBasketUSD);
+   if(total>0 && fl>=tpTarget)
    {
-      ulong ticket = OrderGetTicket(i);
-      if(ticket == 0) continue;
-      if(OrderGetString(ORDER_SYMBOL) != _Symbol) continue;
-      if((ulong)OrderGetInteger(ORDER_MAGIC) != magic) continue;
-      if(!trade.OrderDelete(ticket))
-         Print("Robot V10: gagal hapus pending #", ticket, " rc=", trade.ResultRetcode(), " ", trade.ResultRetcodeDescription());
+      CloseAll();
+      gLastBar=0;   // boleh entry lagi di tick berikutnya
+      return;
    }
-}
-
-void RemoveExpiredTraps()
-{
-   if(InpTrapExpiryMinutes <= 0) return;
-   long life = (long)InpTrapExpiryMinutes * 60;
-   ulong magic = MagicOf(ROLE_TRAP);
-   for(int i = OrdersTotal() - 1; i >= 0; i--)
+   //--- SL basket (opsional)
+   if(total>0 && InpBasketSLUSD>0 && fl<=-UsdToAcct(InpBasketSLUSD))
    {
-      ulong ticket = OrderGetTicket(i);
-      if(ticket == 0) continue;
-      if(OrderGetString(ORDER_SYMBOL) != _Symbol) continue;
-      if((ulong)OrderGetInteger(ORDER_MAGIC) != magic) continue;
-      datetime setup = (datetime)OrderGetInteger(ORDER_TIME_SETUP);
-      if(TimeCurrent() - setup >= life)
-      {
-         if(trade.OrderDelete(ticket))
-            Print("Robot V10: jebakan kedaluwarsa, pending #", ticket, " dihapus");
-      }
-   }
-}
-
-bool IsNewBar()
-{
-   datetime t = iTime(_Symbol, _Period, 0);
-   if(t == 0) return false;
-   if(t == g_lastBar) return false;
-   g_lastBar = t;
-   return true;
-}
-
-void StartCooldown()
-{
-   g_cooldownTo = TimeCurrent() + (datetime)InpCooldownBars * PeriodSeconds(_Period);
-}
-
-//+------------------------------------------------------------------+
-//| Tutup semua posisi basket + pending jebakan                      |
-//+------------------------------------------------------------------+
-void CloseBasket()
-{
-   int roles[3] = { ROLE_BRK, ROLE_HOLD, ROLE_CHASE };
-   for(int r = 0; r < 3; r++)
-   {
-      ulong magic = MagicOf(roles[r]);
-      for(int i = PositionsTotal() - 1; i >= 0; i--)
-      {
-         ulong ticket = PositionGetTicket(i);
-         if(ticket == 0) continue;
-         if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
-         if((ulong)PositionGetInteger(POSITION_MAGIC) != magic) continue;
-         trade.SetExpertMagicNumber(magic);
-         if(!trade.PositionClose(ticket))
-            Print("Robot V10: gagal tutup posisi #", ticket, " rc=", trade.ResultRetcode(), " ", trade.ResultRetcodeDescription());
-      }
-   }
-   DeleteTraps();
-}
-
-//+------------------------------------------------------------------+
-//| Skenario 3: buka hedge lawan arah, dibagi 2 (tahan + kejar)      |
-//+------------------------------------------------------------------+
-void OpenHedge(long brkType, double brkOpen, double brkLots, double initialLoss)
-{
-   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
-   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
-
-   double baseLot  = NormalizeLot(InpBaseLot);
-   double totalLot = NormalizeLot(baseLot * MathMax(InpHedgeMultiplier, 2.0));
-   double holdLot  = baseLot;                    // 0.10 lot : tahan minus awal
-   double chaseLot = NormalizeLot(totalLot - holdLot); // 0.10 lot : kejar profit
-   if(chaseLot <= 0.0)
-   {
-      Print("Robot V10: lot hedge terlalu kecil untuk dibagi (perbesar InpHedgeMultiplier).");
+      CloseAll();
+      gLastBar=0;
       return;
    }
 
-   // TP hedge: harga harus bergerak chaseDist dari entry hedge.
-   // chaseDist = minus awal saat hedge (diubah ke jarak harga pada lot kejar) + InpNetProfitPrice
-   // contoh video: 1.20 + 5.00 = 6.20
-   double initLossDist = initialLoss / (g_valuePerPricePerLot * chaseLot);
-   double chaseDist  = initLossDist + InpNetProfitPrice;
-   if(chaseDist <= 0.0) return;
-   double chaseMoney = PriceToMoney(chaseDist, chaseLot); // untung lot kejar saat TP kena
+   //--- blokir entry baru saat DD bahaya
+   double eqUSC=AcctToUSC(AccountInfoDouble(ACCOUNT_EQUITY));
+   double ddPct=(gPeak>0)?(gPeak-eqUSC)/gPeak*100.0:0.0;
+   if(ddPct>=InpDDDangerPct) return;
 
-   // Kedua setengah hedge diberi TP di harga yang sama. Saat harga sampai
-   // di situ, tahan + kejar tutup bersamaan, lalu basket ditutup -> profit bersih.
-   double tpPrice = NormalizePrice((brkType == POSITION_TYPE_BUY) ? bid - chaseDist : ask + chaseDist);
+   if(!SessionOK()) return;
+   if(NewsBlocked()) return;
 
-   if(brkType == POSITION_TYPE_BUY)
+   datetime bt=iTime(_Symbol,InpSignalTF,0);
+   bool newBar=(bt!=gLastBar && bt>0);
+   if(newBar) gLastBar=bt;
+
+   //--- belum ada posisi: cari sinyal di bar baru
+   if(total==0)
    {
-      // BUY breakout minus -> hedge SELL
-      trade.SetExpertMagicNumber(MagicOf(ROLE_HOLD));
-      if(!trade.Sell(holdLot, _Symbol, 0.0, 0.0, tpPrice, "V10-HOLD"))
-      {
-         Print("Robot V10: gagal buka SELL tahan rc=", trade.ResultRetcode(), " ", trade.ResultRetcodeDescription());
-         return;
-      }
-      trade.SetExpertMagicNumber(MagicOf(ROLE_CHASE));
-      if(!trade.Sell(chaseLot, _Symbol, 0.0, 0.0, tpPrice, "V10-CHASE"))
-      {
-         Print("Robot V10: gagal buka SELL kejar rc=", trade.ResultRetcode(), " ", trade.ResultRetcodeDescription());
-         // batalkan setengah tahan agar state tetap bersih -> dicoba lagi tick berikutnya
-         ulong h = FindPos(ROLE_HOLD);
-         if(h != 0) { trade.SetExpertMagicNumber(MagicOf(ROLE_HOLD)); trade.PositionClose(h); }
-         return;
-      }
-   }
-   else
-   {
-      // SELL breakout minus -> hedge BUY
-      trade.SetExpertMagicNumber(MagicOf(ROLE_HOLD));
-      if(!trade.Buy(holdLot, _Symbol, 0.0, 0.0, tpPrice, "V10-HOLD"))
-      {
-         Print("Robot V10: gagal buka BUY tahan rc=", trade.ResultRetcode(), " ", trade.ResultRetcodeDescription());
-         return;
-      }
-      trade.SetExpertMagicNumber(MagicOf(ROLE_CHASE));
-      if(!trade.Buy(chaseLot, _Symbol, 0.0, 0.0, tpPrice, "V10-CHASE"))
-      {
-         Print("Robot V10: gagal buka BUY kejar rc=", trade.ResultRetcode(), " ", trade.ResultRetcodeDescription());
-         ulong h = FindPos(ROLE_HOLD);
-         if(h != 0) { trade.SetExpertMagicNumber(MagicOf(ROLE_HOLD)); trade.PositionClose(h); }
-         return;
-      }
-   }
-
-   // TP order breakout dilepas. Setelah hedge aktif, basket hanya keluar di:
-   // (1) TP hedge kena, atau (2) harga balik ke harga entry breakout (batas zona).
-   ulong bt = FindPos(ROLE_BRK);
-   if(bt != 0 && PositionSelectByTicket(bt) && PositionGetDouble(POSITION_TP) > 0.0)
-   {
-      double sl = PositionGetDouble(POSITION_SL);
-      trade.SetExpertMagicNumber(MagicOf(ROLE_BRK));
-      if(!trade.PositionModify(bt, sl, 0.0))
-         Print("Robot V10: gagal lepas TP breakout rc=", trade.ResultRetcode(), " ", trade.ResultRetcodeDescription());
-   }
-
-   PrintFormat("Robot V10: HEDGE aktif. Minus awal %.2f | hedge %.2f lot (tahan %.2f + kejar %.2f) | TP hedge di harga %.2f (untung %.2f) | entry breakout %.2f",
-               initialLoss, holdLot + chaseLot, holdLot, chaseLot, tpPrice, chaseMoney, brkOpen);
-}
-
-//+------------------------------------------------------------------+
-//| Kelola posisi breakout yang sedang berjalan                      |
-//+------------------------------------------------------------------+
-void ManageBreakout(ulong brk, ulong hold, ulong chase)
-{
-   if(!PositionSelectByTicket(brk)) return;
-   long   type   = PositionGetInteger(POSITION_TYPE);
-   double open   = PositionGetDouble(POSITION_PRICE_OPEN);
-   double lots   = PositionGetDouble(POSITION_VOLUME);
-   double profit = PositionGetDouble(POSITION_PROFIT);
-   double bid    = SymbolInfoDouble(_Symbol, SYMBOL_BID);
-   double ask    = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
-
-   if(hold == 0 && chase == 0)
-   {
-      // Skenario 1 / 3: breakout berjalan, belum di-hedge.
-      // Hedge aktif saat harga melawan entry sejauh InpHedgeTriggerPrice.
-      double moveAgainst = (type == POSITION_TYPE_BUY) ? (open - bid) : (ask - open);
-      if(moveAgainst >= InpHedgeTriggerPrice)
-         OpenHedge(type, open, lots, -profit);
+      if(!newBar) return;
+      int sig=Signal();
+      if(sig>0) trade.Buy(NormalizeLot(InpLot),_Symbol,0,0,0,"ALPER");
+      else if(sig<0) trade.Sell(NormalizeLot(InpLot),_Symbol,0,0,0,"ALPER");
       return;
    }
 
-   // Skenario 4: hedge aktif. Bila TP hedge kena (posisi chase / hold hilang),
-   // tutup sisa basket -> profit bersih terkunci.
-   if(chase == 0 || hold == 0)
-   {
-      Print("Robot V10: TP hedge kena -> tutup basket (profit bersih).");
-      CloseBasket();
-      StartCooldown();
-      return;
-   }
-
-   // Pengaman batas zona: harga balik ke harga entry breakout
-   if(InpCloseAtZoneTop)
-   {
-      if(type == POSITION_TYPE_BUY && bid >= open)
-      {
-         Print("Robot V10: harga balik ke batas atas zona -> tutup basket.");
-         CloseBasket();
-         StartCooldown();
-         return;
-      }
-      if(type == POSITION_TYPE_SELL && ask <= open)
-      {
-         Print("Robot V10: harga balik ke batas bawah zona -> tutup basket.");
-         CloseBasket();
-         StartCooldown();
-         return;
-      }
-   }
+   //--- sudah ada posisi: tambah layer searah
+   if(buys>0 && sells==0) TryLayer(0);
+   else if(sells>0 && buys==0) TryLayer(1);
 }
 
 //+------------------------------------------------------------------+
-//| Skenario 1: pindai konsolidasi lalu pasang jebakan 2 arah        |
-//+------------------------------------------------------------------+
-void ScanAndTrap()
-{
-   int n = MathMax(2, InpConsolBars);
-   double hh = 0.0, ll = 0.0;
-   for(int i = 1; i <= n; i++)
-   {
-      double h = iHigh(_Symbol, _Period, i);
-      double l = iLow(_Symbol, _Period, i);
-      if(h <= 0.0 || l <= 0.0) return;
-      if(i == 1) { hh = h; ll = l; }
-      else       { hh = MathMax(hh, h); ll = MathMin(ll, l); }
-   }
-
-   double rangePoints = (hh - ll) / _Point;
-   if(rangePoints > InpMaxRangePoints) return; // belum konsolidasi
-
-   double bid   = SymbolInfoDouble(_Symbol, SYMBOL_BID);
-   double ask   = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
-   long   stops = SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL);
-   double minDist = (double)stops * _Point;
-
-   double mid = (hh + ll) / 2.0;
-   double off = (double)InpTrapOffsetPoints * _Point;
-   double buyStop  = NormalizePrice(mid + off);
-   double sellStop = NormalizePrice(mid - off);
-
-   // Order stop harus berada di luar harga sekarang (sesuai jarak minimum broker)
-   if(buyStop  < ask + minDist) return;
-   if(sellStop > bid - minDist) return;
-
-   double lot  = NormalizeLot(InpBaseLot);
-   double tpDist = InpBreakoutTPPrice;
-   if(tpDist <= 0.0) return;
-   if(tpDist < minDist) tpDist = minDist;
-   double tpBuy  = NormalizePrice(buyStop + tpDist);
-   double tpSell = NormalizePrice(sellStop - tpDist);
-
-   trade.SetExpertMagicNumber(MagicOf(ROLE_TRAP));
-   bool okBuy = trade.BuyStop(lot, buyStop, _Symbol, 0.0, tpBuy, ORDER_TIME_GTC, 0, "V10-TRAP");
-   if(!okBuy)
-      Print("Robot V10: gagal pasang Buy Stop rc=", trade.ResultRetcode(), " ", trade.ResultRetcodeDescription());
-
-   bool okSell = trade.SellStop(lot, sellStop, _Symbol, 0.0, tpSell, ORDER_TIME_GTC, 0, "V10-TRAP");
-   if(!okSell)
-      Print("Robot V10: gagal pasang Sell Stop rc=", trade.ResultRetcode(), " ", trade.ResultRetcodeDescription());
-
-   if(okBuy && okSell)
-      PrintFormat("Robot V10: JEBAKAN 2 ARAH | konsolidasi %.2f-%.2f (tengah %.2f) | Buy Stop %.2f TP %.2f | Sell Stop %.2f TP %.2f | lot %.2f",
-                  ll, hh, mid, buyStop, tpBuy, sellStop, tpSell, lot);
-   else
-      DeleteTraps(); // jangan tinggalkan satu kaki jebakan
-}
-
-//+------------------------------------------------------------------+
-//| Event handlers                                                   |
+//| Event handler                                                    |
 //+------------------------------------------------------------------+
 int OnInit()
 {
-   trade.SetExpertMagicNumber((ulong)InpMagic);
-   trade.SetDeviationInPoints((ulong)InpSlippagePoints);
-   trade.SetTypeFillingBySymbol(_Symbol);
-   trade.LogLevel(LOG_LEVEL_ERRORS);
+   gX=InpPanelX;
+   gY=InpPanelY;
+   gW=InpPanelW;
 
-   g_valuePerPricePerLot = CalcValuePerPricePerLot();
-   if(g_valuePerPricePerLot <= 0.0)
-   {
-      Print("Robot V10: nilai tick simbol tidak terbaca. EA dihentikan.");
-      return(INIT_FAILED);
-   }
-   if(!HedgingAccount())
-      Print("Robot V10: PERINGATAN - akun bukan mode HEDGING. Hedge 0.02 lot tidak bisa jalan. Gunakan akun hedging MT5.");
-   double baseLot = NormalizeLot(InpBaseLot);
-   PrintFormat("Robot V10 siap di %s %s | akun %s | nilai 1.00 harga per 1 lot = %.2f | lot dasar %.2f | hedge %.2f lot | TP breakout %.2f harga (= %.2f uang) | hedge aktif di %.2f harga | profit bersih %.2f harga (= %.2f uang)",
-               _Symbol, EnumToString(_Period), AccountInfoString(ACCOUNT_CURRENCY), g_valuePerPricePerLot, baseLot, baseLot * MathMax(InpHedgeMultiplier, 2.0),
-               InpBreakoutTPPrice, PriceToMoney(InpBreakoutTPPrice, baseLot), InpHedgeTriggerPrice, InpNetProfitPrice, PriceToMoney(InpNetProfitPrice, baseLot));
+   trade.SetExpertMagicNumber(InpMagic);
+   trade.SetDeviationInPoints(30);
+   trade.SetTypeFillingBySymbol(_Symbol);
+
+   gHf=iMA(_Symbol,InpSignalTF,InpEmaFast,0,MODE_EMA,PRICE_CLOSE);
+   gHs=iMA(_Symbol,InpSignalTF,InpEmaSlow,0,MODE_EMA,PRICE_CLOSE);
+
+   ObjectsDeleteAll(0,PFX);
+   LoadState();
+   EventSetTimer(1);
+   RefreshPanel();
    return(INIT_SUCCEEDED);
 }
 
 void OnDeinit(const int reason)
 {
-   Comment("");
+   EventKillTimer();
+   SaveState();
+   if(gHf!=INVALID_HANDLE) IndicatorRelease(gHf);
+   if(gHs!=INVALID_HANDLE) IndicatorRelease(gHs);
+   ObjectsDeleteAll(0,PFX);
+   ChartRedraw();
 }
 
 void OnTick()
 {
-   if(!HedgingAccount())
-   {
-      Comment("Robot V10: butuh akun HEDGING");
-      return;
-   }
+   UpdatePeakDD();
+   if(InpMode==ALPER_AUTO) Manage();
+}
 
-   ulong brk   = FindPos(ROLE_BRK);
-   ulong hold  = FindPos(ROLE_HOLD);
-   ulong chase = FindPos(ROLE_CHASE);
-
-   //--- Ada posisi basket (breakout / hedge) -> kelola
-   if(brk != 0 || hold != 0 || chase != 0)
-   {
-      DeleteTraps(); // OCO: kaki jebakan yang tidak tereksekusi dihapus
-
-      if(brk != 0)
-      {
-         ManageBreakout(brk, hold, chase);
-         ulong bStill = FindPos(ROLE_BRK);
-         if(bStill != 0)
-         {
-            ulong chStill = FindPos(ROLE_CHASE);
-            if(chStill == 0)
-            {
-               double btp = 0.0;
-               if(PositionSelectByTicket(bStill)) btp = PositionGetDouble(POSITION_TP);
-               Comment(StringFormat("Robot V10: BREAKOUT AKTIF | TP di harga %.2f | target %.2f", btp, PriceToMoney(InpBreakoutTPPrice, NormalizeLot(InpBaseLot))));
-            }
-            else
-            {
-               double ctp = 0.0, bopen = 0.0;
-               if(PositionSelectByTicket(chStill)) ctp = PositionGetDouble(POSITION_TP);
-               if(PositionSelectByTicket(bStill))  bopen = PositionGetDouble(POSITION_PRICE_OPEN);
-               Comment(StringFormat("Robot V10: HEDGE AKTIF | TP hedge %.2f = tutup semua | harga balik ke %.2f = tutup semua | target bersih %.2f", ctp, bopen, PriceToMoney(InpNetProfitPrice, NormalizeLot(InpBaseLot))));
-            }
-         }
-      }
-      else
-      {
-         // Posisi breakout hilang (TP/SL) tetapi hedge masih ada -> tutup sisa basket
-         CloseBasket();
-         StartCooldown();
-      }
-      return;
-   }
-
-   //--- Tidak ada posisi: siapkan jebakan baru
-   RemoveExpiredTraps();
-   if(HasTrap())
-   {
-      Comment("Robot V10: MENUNGGU JEBAKAN 2 ARAH TERSENTUH");
-      return;
-   }
-   if(!IsNewBar()) return;
-   if(TimeCurrent() < g_cooldownTo)
-   {
-      Comment("Robot V10: JEDA SETELAH BASKET SELESAI");
-      return;
-   }
-   if(InpMaxSpreadPoints > 0 && SpreadPoints() > InpMaxSpreadPoints) return;
-
-   ScanAndTrap();
-
-   if(HasTrap())
-      Comment("Robot V10: JEBAKAN 2 ARAH TERPASANG (Buy Stop + Sell Stop)");
-   else
-      Comment("Robot V10: SCANNING PRICE ACTION");
+void OnTimer()
+{
+   UpdatePeakDD();
+   RefreshPanel();
 }
 //+------------------------------------------------------------------+
