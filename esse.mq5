@@ -1,6 +1,40 @@
+//+------------------------------------------------------------------+
+//|                                           RobotV10_XAUUSD_M1.mq5 |
+//|        EA "Robot V10" - XAUUSD M1 - dari video akun TikTok       |
+//|        "Cara Robot Versi 10 Bekerja"                             |
+//+------------------------------------------------------------------+
+//  ALUR SESUAI VIDEO:
+//  1. INITIAL - Robot memindai price action. Saat emas konsolidasi
+//     (contoh: Konsolidasi @ 2650.00), robot memasang jebakan 2 arah
+//     otomatis: Buy Stop 2652.00 dan Sell Stop 2648.00 (lot 0.10).
+//  2. SKENARIO 1 (Breakout) - Harga breakout naik: Buy Stop tereksekusi,
+//     Sell Stop dihapus. Order berjalan ke TP +$35.00 (lot 0.10).
+//     (Berlaku juga arah sebaliknya bila Sell Stop yang tereksekusi.)
+//  3. SKENARIO 2 (Balik arah) - Harga berbalik: floating order breakout
+//     menyentuh -$12.00. Robot mengunci dengan hedging: buka order lawan
+//     0.20 lot (2x lot dasar) di pasar. Zona dikunci dari harga entry
+//     breakout sampai harga hedge.
+//  4. PEMBAGIAN HEDGE 0.20 LOT - 0.10 lot "Tahan Minus Awal" (menahan
+//     minus order breakout, tanpa TP) + 0.10 lot "Kejar Profit" yang
+//     mengikuti turunnya harga dengan TP +$62.00 (= minus awal $12 +
+//     profit bersih $50). Saat TP itu kena, seluruh basket ditutup:
+//     PROFIT BERSIH +$50.00.
+//
+//  Catatan: video hanya menampilkan angka-angka di atas. Aturan yang
+//  tidak dijelaskan di video (definisi konsolidasi, masa berlaku order,
+//  batas zona) dibuat sebagai input dengan nilai awal yang wajar.
+//  EA ini butuh akun MT5 mode HEDGING (bisa lebih dari 1 posisi searah).
+//
+//  LOT & TARGET:
+//  Lot dasar 0.01 -> hedge 2x = 0.02 lot (0.01 tahan + 0.01 kejar).
+//  Semua target memakai JARAK HARGA (bukan dolar), persis seperti video:
+//  TP breakout 3.50 dari entry, hedge aktif saat harga melawan 1.20,
+//  TP hedge 6.20 dari entry hedge (= 1.20 + 5.00 profit bersih).
+//  Jadi tetap benar di akun biasa maupun akun cent berapa pun kontraknya.
+//+------------------------------------------------------------------+
 #property copyright "Robot V10"
-#property version   "1.10"
-#property description "Robot V10 - jebakan 2 arah saat konsolidasi, TP breakout, hedge 2x lot, tutup basket di profit bersih (XAUUSD M1, lot dasar 0.01, hedge 0.02, cocok akun cent)"
+#property version   "1.20"
+#property description "Robot V10 - jebakan 2 arah saat konsolidasi, TP breakout 3.50 harga, hedge 2x lot saat melawan 1.20, TP hedge 6.20 (XAUUSD M1, lot 0.01, hedge 0.02)"
 
 #include <Trade\Trade.mqh>
 
@@ -19,12 +53,12 @@ input int    InpTrapExpiryMinutes = 60;     // Jebakan kedaluwarsa bila tak ters
 input int    InpCooldownBars      = 3;      // Jeda (candle) setelah basket selesai sebelum scan lagi
 
 input group "=== 2. Skenario 1: Breakout kejar profit ==="
-input double InpBreakoutTPMoney   = 3.50;   // TP order breakout (dolar; 1/10 dari video $35 krn lot 0.01)
+input double InpBreakoutTPPrice   = 3.50;   // TP breakout: jarak harga dari entry (contoh video: 3.50)
 
 input group "=== 3-4. Skenario 2: Hedging Fixed Zone ==="
-input double InpHedgeTriggerMoney = 1.20;   // Floating minus yang memicu hedge (dolar; 1/10 dari video $12)
+input double InpHedgeTriggerPrice = 1.20;   // Hedge aktif saat harga melawan entry sejauh ini (contoh video: 1.20)
 input double InpHedgeMultiplier   = 2.0;    // Pengali lot hedge (2.0 = 0.02 lot)
-input double InpNetProfitMoney    = 5.00;   // Target PROFIT BERSIH basket (dolar; 1/10 dari video $50)
+input double InpNetProfitPrice    = 5.00;   // Target profit bersih: jarak harga yang dicari lot kejar (contoh video: 5.00)
 input bool   InpCloseAtZoneTop    = true;   // Tutup basket bila harga balik ke harga entry breakout (batas zona)
 
 //--- Peran order dibedakan lewat magic number (aman saat EA restart)
@@ -35,7 +69,6 @@ input bool   InpCloseAtZoneTop    = true;   // Tutup basket bila harga balik ke 
 
 CTrade   trade;
 double   g_valuePerPricePerLot = 0.0;  // uang (mata uang akun) per 1.0 gerak harga per 1.0 lot
-double   g_moneyScale = 1.0;           // 1 = akun biasa (USD), 100 = akun cent (input dolar -> sen)
 datetime g_lastBar    = 0;
 datetime g_cooldownTo = 0;
 
@@ -65,30 +98,11 @@ double CalcValuePerPricePerLot()
    return tv / ts;
 }
 
-// Jarak harga untuk mencapai sejumlah uang pada lot tertentu
-double MoneyToPrice(double money, double lots)
+// Uang (mata uang akun) untuk sejumlah jarak harga pada lot tertentu
+double PriceToMoney(double priceDist, double lots)
 {
-   if(g_valuePerPricePerLot <= 0.0 || lots <= 0.0) return 0.0;
-   return money / (g_valuePerPricePerLot * lots);
+   return priceDist * g_valuePerPricePerLot * lots;
 }
-
-// Akun cent: mata uang akun berakhiran 'c' (USDc, USC, EURc) atau memuat "cent"
-bool IsCentAccount()
-{
-   string cur = AccountInfoString(ACCOUNT_CURRENCY);
-   StringToLower(cur);
-   if(StringFind(cur, "cent") >= 0) return true;
-   int len = StringLen(cur);
-   if(len >= 3 && StringSubstr(cur, len - 1, 1) == "c") return true;
-   return false;
-}
-
-// Target uang dari input (dolar) -> satuan uang akun (sen bila akun cent)
-double MoneyTarget(double inpDollars) { return inpDollars * g_moneyScale; }
-
-double BreakoutTPTarget()  { return MoneyTarget(InpBreakoutTPMoney); }
-double HedgeTriggerTarget() { return MoneyTarget(InpHedgeTriggerMoney); }
-double NetProfitTarget()   { return MoneyTarget(InpNetProfitMoney); }
 
 bool HedgingAccount()
 {
@@ -219,24 +233,29 @@ void OpenHedge(long brkType, double brkOpen, double brkLots, double initialLoss)
       return;
    }
 
-   // TP setengah "kejar profit" = minus awal yang dikunci + target profit bersih
-   // contoh video: 12 + 50 = $62 untuk 0.10 lot -> harga bergerak 6.20
-   double chaseMoney = initialLoss + NetProfitTarget();
-   double chaseDist  = MoneyToPrice(chaseMoney, chaseLot);
+   // TP hedge: harga harus bergerak chaseDist dari entry hedge.
+   // chaseDist = minus awal saat hedge (diubah ke jarak harga pada lot kejar) + InpNetProfitPrice
+   // contoh video: 1.20 + 5.00 = 6.20
+   double initLossDist = initialLoss / (g_valuePerPricePerLot * chaseLot);
+   double chaseDist  = initLossDist + InpNetProfitPrice;
    if(chaseDist <= 0.0) return;
+   double chaseMoney = PriceToMoney(chaseDist, chaseLot); // untung lot kejar saat TP kena
+
+   // Kedua setengah hedge diberi TP di harga yang sama. Saat harga sampai
+   // di situ, tahan + kejar tutup bersamaan, lalu basket ditutup -> profit bersih.
+   double tpPrice = NormalizePrice((brkType == POSITION_TYPE_BUY) ? bid - chaseDist : ask + chaseDist);
 
    if(brkType == POSITION_TYPE_BUY)
    {
       // BUY breakout minus -> hedge SELL
       trade.SetExpertMagicNumber(MagicOf(ROLE_HOLD));
-      if(!trade.Sell(holdLot, _Symbol, 0.0, 0.0, 0.0, "V10-HOLD"))
+      if(!trade.Sell(holdLot, _Symbol, 0.0, 0.0, tpPrice, "V10-HOLD"))
       {
          Print("Robot V10: gagal buka SELL tahan rc=", trade.ResultRetcode(), " ", trade.ResultRetcodeDescription());
          return;
       }
       trade.SetExpertMagicNumber(MagicOf(ROLE_CHASE));
-      double tp = NormalizePrice(bid - chaseDist);
-      if(!trade.Sell(chaseLot, _Symbol, 0.0, 0.0, tp, "V10-CHASE"))
+      if(!trade.Sell(chaseLot, _Symbol, 0.0, 0.0, tpPrice, "V10-CHASE"))
       {
          Print("Robot V10: gagal buka SELL kejar rc=", trade.ResultRetcode(), " ", trade.ResultRetcodeDescription());
          // batalkan setengah tahan agar state tetap bersih -> dicoba lagi tick berikutnya
@@ -249,14 +268,13 @@ void OpenHedge(long brkType, double brkOpen, double brkLots, double initialLoss)
    {
       // SELL breakout minus -> hedge BUY
       trade.SetExpertMagicNumber(MagicOf(ROLE_HOLD));
-      if(!trade.Buy(holdLot, _Symbol, 0.0, 0.0, 0.0, "V10-HOLD"))
+      if(!trade.Buy(holdLot, _Symbol, 0.0, 0.0, tpPrice, "V10-HOLD"))
       {
          Print("Robot V10: gagal buka BUY tahan rc=", trade.ResultRetcode(), " ", trade.ResultRetcodeDescription());
          return;
       }
       trade.SetExpertMagicNumber(MagicOf(ROLE_CHASE));
-      double tp = NormalizePrice(ask + chaseDist);
-      if(!trade.Buy(chaseLot, _Symbol, 0.0, 0.0, tp, "V10-CHASE"))
+      if(!trade.Buy(chaseLot, _Symbol, 0.0, 0.0, tpPrice, "V10-CHASE"))
       {
          Print("Robot V10: gagal buka BUY kejar rc=", trade.ResultRetcode(), " ", trade.ResultRetcodeDescription());
          ulong h = FindPos(ROLE_HOLD);
@@ -265,8 +283,19 @@ void OpenHedge(long brkType, double brkOpen, double brkLots, double initialLoss)
       }
    }
 
-   PrintFormat("Robot V10: HEDGE aktif. Minus awal $%.2f | hedge %.2f lot (tahan %.2f + kejar %.2f) | TP kejar $%.2f | entry breakout %.2f",
-               initialLoss, holdLot + chaseLot, holdLot, chaseLot, chaseMoney, brkOpen);
+   // TP order breakout dilepas. Setelah hedge aktif, basket hanya keluar di:
+   // (1) TP hedge kena, atau (2) harga balik ke harga entry breakout (batas zona).
+   ulong bt = FindPos(ROLE_BRK);
+   if(bt != 0 && PositionSelectByTicket(bt) && PositionGetDouble(POSITION_TP) > 0.0)
+   {
+      double sl = PositionGetDouble(POSITION_SL);
+      trade.SetExpertMagicNumber(MagicOf(ROLE_BRK));
+      if(!trade.PositionModify(bt, sl, 0.0))
+         Print("Robot V10: gagal lepas TP breakout rc=", trade.ResultRetcode(), " ", trade.ResultRetcodeDescription());
+   }
+
+   PrintFormat("Robot V10: HEDGE aktif. Minus awal %.2f | hedge %.2f lot (tahan %.2f + kejar %.2f) | TP hedge di harga %.2f (untung %.2f) | entry breakout %.2f",
+               initialLoss, holdLot + chaseLot, holdLot, chaseLot, tpPrice, chaseMoney, brkOpen);
 }
 
 //+------------------------------------------------------------------+
@@ -284,17 +313,19 @@ void ManageBreakout(ulong brk, ulong hold, ulong chase)
 
    if(hold == 0 && chase == 0)
    {
-      // Skenario 1 / 3: breakout berjalan, belum di-hedge
-      if(profit <= -HedgeTriggerTarget())
+      // Skenario 1 / 3: breakout berjalan, belum di-hedge.
+      // Hedge aktif saat harga melawan entry sejauh InpHedgeTriggerPrice.
+      double moveAgainst = (type == POSITION_TYPE_BUY) ? (open - bid) : (ask - open);
+      if(moveAgainst >= InpHedgeTriggerPrice)
          OpenHedge(type, open, lots, -profit);
       return;
    }
 
-   // Skenario 4: hedge aktif. Bila setengah "kejar profit" sudah kena TP
-   // (posisi chase hilang), tutup sisa basket -> profit bersih terkunci.
-   if(chase == 0)
+   // Skenario 4: hedge aktif. Bila TP hedge kena (posisi chase / hold hilang),
+   // tutup sisa basket -> profit bersih terkunci.
+   if(chase == 0 || hold == 0)
    {
-      Print("Robot V10: TP setengah 'kejar profit' kena -> tutup basket (profit bersih).");
+      Print("Robot V10: TP hedge kena -> tutup basket (profit bersih).");
       CloseBasket();
       StartCooldown();
       return;
@@ -354,7 +385,7 @@ void ScanAndTrap()
    if(sellStop > bid - minDist) return;
 
    double lot  = NormalizeLot(InpBaseLot);
-   double tpDist = MoneyToPrice(BreakoutTPTarget(), lot);
+   double tpDist = InpBreakoutTPPrice;
    if(tpDist <= 0.0) return;
    if(tpDist < minDist) tpDist = minDist;
    double tpBuy  = NormalizePrice(buyStop + tpDist);
@@ -392,14 +423,12 @@ int OnInit()
       Print("Robot V10: nilai tick simbol tidak terbaca. EA dihentikan.");
       return(INIT_FAILED);
    }
-   g_moneyScale = IsCentAccount() ? 100.0 : 1.0;
    if(!HedgingAccount())
       Print("Robot V10: PERINGATAN - akun bukan mode HEDGING. Hedge 0.02 lot tidak bisa jalan. Gunakan akun hedging MT5.");
-   string acctNote = (g_moneyScale > 1.0) ? "CENT: input dolar x100" : "biasa";
-   PrintFormat("Robot V10 siap di %s %s | akun %s (%s) | uang per 1.0 harga per 1.0 lot = %.2f | lot dasar %.2f | hedge %.2f lot | TP breakout %.2f | trigger hedge %.2f | profit bersih %.2f (semua dalam mata uang akun)",
-               _Symbol, EnumToString(_Period), AccountInfoString(ACCOUNT_CURRENCY), acctNote,
-               g_valuePerPricePerLot, NormalizeLot(InpBaseLot), NormalizeLot(InpBaseLot) * MathMax(InpHedgeMultiplier, 2.0),
-               BreakoutTPTarget(), HedgeTriggerTarget(), NetProfitTarget());
+   double baseLot = NormalizeLot(InpBaseLot);
+   PrintFormat("Robot V10 siap di %s %s | akun %s | nilai 1.00 harga per 1 lot = %.2f | lot dasar %.2f | hedge %.2f lot | TP breakout %.2f harga (= %.2f uang) | hedge aktif di %.2f harga | profit bersih %.2f harga (= %.2f uang)",
+               _Symbol, EnumToString(_Period), AccountInfoString(ACCOUNT_CURRENCY), g_valuePerPricePerLot, baseLot, baseLot * MathMax(InpHedgeMultiplier, 2.0),
+               InpBreakoutTPPrice, PriceToMoney(InpBreakoutTPPrice, baseLot), InpHedgeTriggerPrice, InpNetProfitPrice, PriceToMoney(InpNetProfitPrice, baseLot));
    return(INIT_SUCCEEDED);
 }
 
@@ -428,9 +457,24 @@ void OnTick()
       if(brk != 0)
       {
          ManageBreakout(brk, hold, chase);
-         if(FindPos(ROLE_BRK) != 0)
-            Comment("Robot V10: ", (hold == 0 && chase == 0) ? "BREAKOUT AKTIF - kejar profit $" : "HEDGE AKTIF - basket menuju profit bersih $",
-                    DoubleToString((hold == 0 && chase == 0) ? BreakoutTPTarget() : NetProfitTarget(), 2));
+         ulong bStill = FindPos(ROLE_BRK);
+         if(bStill != 0)
+         {
+            ulong chStill = FindPos(ROLE_CHASE);
+            if(chStill == 0)
+            {
+               double btp = 0.0;
+               if(PositionSelectByTicket(bStill)) btp = PositionGetDouble(POSITION_TP);
+               Comment(StringFormat("Robot V10: BREAKOUT AKTIF | TP di harga %.2f | target %.2f", btp, PriceToMoney(InpBreakoutTPPrice, NormalizeLot(InpBaseLot))));
+            }
+            else
+            {
+               double ctp = 0.0, bopen = 0.0;
+               if(PositionSelectByTicket(chStill)) ctp = PositionGetDouble(POSITION_TP);
+               if(PositionSelectByTicket(bStill))  bopen = PositionGetDouble(POSITION_PRICE_OPEN);
+               Comment(StringFormat("Robot V10: HEDGE AKTIF | TP hedge %.2f = tutup semua | harga balik ke %.2f = tutup semua | target bersih %.2f", ctp, bopen, PriceToMoney(InpNetProfitPrice, NormalizeLot(InpBaseLot))));
+            }
+         }
       }
       else
       {
