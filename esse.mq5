@@ -1,37 +1,3 @@
-//+------------------------------------------------------------------+
-//|                                           RobotV10_XAUUSD_M1.mq5 |
-//|        EA "Robot V10" - XAUUSD M1 - dari video akun TikTok       |
-//|        "Cara Robot Versi 10 Bekerja"                             |
-//+------------------------------------------------------------------+
-//  ALUR SESUAI VIDEO:
-//  1. INITIAL - Robot memindai price action. Saat emas konsolidasi
-//     (contoh: Konsolidasi @ 2650.00), robot memasang jebakan 2 arah
-//     otomatis: Buy Stop 2652.00 dan Sell Stop 2648.00 (lot 0.10).
-//  2. SKENARIO 1 (Breakout) - Harga breakout naik: Buy Stop tereksekusi,
-//     Sell Stop dihapus. Order berjalan ke TP +$35.00 (lot 0.10).
-//     (Berlaku juga arah sebaliknya bila Sell Stop yang tereksekusi.)
-//  3. SKENARIO 2 (Balik arah) - Harga berbalik: floating order breakout
-//     menyentuh -$12.00. Robot mengunci dengan hedging: buka order lawan
-//     0.20 lot (2x lot dasar) di pasar. Zona dikunci dari harga entry
-//     breakout sampai harga hedge.
-//  4. PEMBAGIAN HEDGE 0.20 LOT - 0.10 lot "Tahan Minus Awal" (menahan
-//     minus order breakout, tanpa TP) + 0.10 lot "Kejar Profit" yang
-//     mengikuti turunnya harga dengan TP +$62.00 (= minus awal $12 +
-//     profit bersih $50). Saat TP itu kena, seluruh basket ditutup:
-//     PROFIT BERSIH +$50.00.
-//
-//  Catatan: video hanya menampilkan angka-angka di atas. Aturan yang
-//  tidak dijelaskan di video (definisi konsolidasi, masa berlaku order,
-//  batas zona) dibuat sebagai input dengan nilai awal yang wajar.
-//  EA ini butuh akun MT5 mode HEDGING (bisa lebih dari 1 posisi searah).
-//
-//  LOT & TARGET:
-//  Lot dasar 0.01 -> hedge 2x = 0.02 lot (0.01 tahan + 0.01 kejar).
-//  Semua target memakai JARAK HARGA (bukan dolar), persis seperti video:
-//  TP breakout 3.50 dari entry, hedge aktif saat harga melawan 1.20,
-//  TP hedge 6.20 dari entry hedge (= 1.20 + 5.00 profit bersih).
-//  Jadi tetap benar di akun biasa maupun akun cent berapa pun kontraknya.
-//+------------------------------------------------------------------+
 #property copyright "Robot V10"
 #property version   "1.20"
 #property description "Robot V10 - jebakan 2 arah saat konsolidasi, TP breakout 3.50 harga, hedge 2x lot saat melawan 1.20, TP hedge 6.20 (XAUUSD M1, lot 0.01, hedge 0.02)"
