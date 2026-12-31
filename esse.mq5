@@ -43,14 +43,14 @@ input double          InpMaxLot                  = 5.00;      // Batas maksimum 
 
 //--- 4. Target Profit & Batas Rugi (Sesuaikan Satuan Akun Cent Anda)
 input group "=== 4. Target Siklus & Harian ==="
-input double          InpCycleProfitUSD          = 2.00;      // Target profit mengambang per siklus basket
+input double          InpCycleProfitUSD          = 10000;      // Target profit mengambang per siklus basket
 input double          InpDailyProfitUSD          = 10000;     // Target profit harian
 input bool            InpStopAfterDailyTarget    = true;      // Berhenti buka posisi baru setelah target harian tercapai
 input double          InpDailyLossUSD            = 30.00;     // Batas rugi harian maksimum
 
 //--- 5. Pengaturan Basket Recovery & Filter Eksekusi
 input group "=== 5. Basket Recovery & Filter Eksekusi ==="
-input int             InpMaxPositions            = 4;         // Maksimum jumlah posisi dalam satu siklus basket
+input int             InpMaxPositions            = 1000;         // Maksimum jumlah posisi dalam satu siklus basket
 input int             InpRecoveryStepPoints      = 300;       // Jarak minimum recovery dari posisi terakhir (points)
 input bool            InpDynamicStepByATR        = true;      // Sesuaikan jarak recovery dengan volatilitas ATR
 input double          InpATRStepFactor           = 0.90;      // Pengali ATR untuk jarak recovery dinamis
