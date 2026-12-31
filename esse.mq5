@@ -2,18 +2,25 @@
 //| Algo Strategy Lab — XAUUSD M1 Scalper & Recovery (HFM Cent)      |
 //+------------------------------------------------------------------+
 #property strict
-#property version   "3.00"
-#property description "EA scalping & basket recovery XAUUSD M1 khusus HFM Cent dengan filter EMA, RSI, ATR, tren M5, break-even, trailing, dan proteksi risiko."
+#property version   "3.05"
+#property description "EA scalping & basket recovery XAUUSD M1 khusus HFM Cent dengan filter EMA, RSI, ATR, ADX (18/22/25), tren M5, break-even, trailing, dan proteksi risiko."
 
 #include <Trade\Trade.mqh>
 CTrade trade;
+
+enum ENUM_ADX_REGIME_MODE
+  {
+   ADX_LOOSE_18    = 0, // ADX >= 18.0 (Lebih banyak sinyal M1)
+   ADX_MODERATE_22 = 1, // ADX >= 22.0 (Menengah)
+   ADX_STRICT_25   = 2  // ADX >= 25.0 (Lebih ketat / anti-sideways)
+  };
 
 //--- 1. Pengaturan Utama & Order
 input group "=== 1. Pengaturan Utama & Order ==="
 input double          InpLots                    = 0.05;      // Lot dasar (HFM Cent: 1 lot = 1 oz XAUUSD)
 input int             InpMagic                   = 900003;    // Magic Number unik EA
 input int             InpSL                      = 220;       // Stop Loss per posisi (points) [0 = nonaktif]
-input int             InpTP                      = 1020;       // Take Profit per posisi (points) [0 = nonaktif]
+input int             InpTP                      = 1020;      // Take Profit per posisi (points) [0 = nonaktif]
 input int             InpSlippagePoints          = 30;        // Toleransi slippage (points)
 
 //--- 2. Filter Sinyal Scalping M1 & Multi-Timeframe
@@ -21,16 +28,23 @@ input group "=== 2. Filter Sinyal M1 & Tren ==="
 input ENUM_TIMEFRAMES InpSignalTF               = PERIOD_M1; // Timeframe scalping utama
 input int             InpFastEMA                 = 13;        // Periode EMA Cepat (responsif M1)
 input int             InpSlowEMA                 = 34;        // Periode EMA Lambat (arah mikro M1)
+input double          InpMinEMASpreadPoints        = 15.0;      // Jarak minimum EMA Cepat & EMA Lambat (points) [0 = nonaktif]
 input double          InpMaxDistFromFastEMA      = 250.0;     // Maksimum jarak close candle dari EMA Cepat (points) [0 = nonaktif]
 input bool            InpRequireFreshCross       = false;     // true = wajib crossover baru, false = selaras tren + momentum
 input int             InpRSIPeriod               = 6;         // Periode RSI cepat untuk M1
-input double          InpRSIBuyLevel             = 55.0;      // Level minimum RSI untuk BUY
-input double          InpRSISellLevel            = 45.0;      // Level maksimum RSI untuk SELL
+input double          InpAntiSidewaysRSIBuy      = 55.0;      // Level minimum RSI BUY
+input double          InpAntiSidewaysRSISell     = 45.0;      // Level maksimum RSI SELL
 input double          InpRSIMaxBuy               = 78.0;      // Batas atas RSI agar tidak BUY di pucuk ekstrem
 input double          InpRSIMinSell              = 22.0;      // Batas bawah RSI agar tidak SELL di dasar ekstrem
 input int             InpATRPeriod               = 14;        // Periode ATR
-input double          InpMinATRPoints            = 90.0;      // Batas minimum ATR (points) — hindari pasar sepi
-input double          InpMaxATRPoints            = 850.0;     // Batas maksimum ATR (points) — hindari spike ekstrem
+input double          InpMinATRPoints            = 40.0;      // Batas minimum ATR (points) — hindari pasar sepi
+input double          InpMaxATRPoints            = 950.0;     // Batas maksimum ATR (points) — hindari spike ekstrem
+input bool            InpUseADXFilter            = true;      // Aktifkan filter kekuatan tren ADX
+input int             InpADXPeriod               = 14;        // Periode ADX
+input ENUM_ADX_REGIME_MODE InpADXRegimeMode    = ADX_LOOSE_18; // Mode level ADX (18.0 / 22.0 / 25.0)
+input double          InpWeakADXLevel            = 18.0;      // Level ADX longgar (18.0)
+input double          InpModerateADXLevel         = 22.0;      // Level ADX menengah (22.0)
+input double          InpMinADXLevel             = 25.0;      // Level ADX ketat (25.0) — hindari pasar lemah / sideways
 input bool            InpUseHTFTrendFilter       = true;      // Aktifkan filter tren timeframe lebih tinggi
 input ENUM_TIMEFRAMES InpTrendTF                 = PERIOD_M5; // Timeframe filter tren (disarankan M5 untuk scalper M1)
 input int             InpTrendEMAPeriod          = 50;        // Periode EMA filter tren
@@ -43,14 +57,14 @@ input double          InpMaxLot                  = 5.00;      // Batas maksimum 
 
 //--- 4. Target Profit & Batas Rugi (Sesuaikan Satuan Akun Cent Anda)
 input group "=== 4. Target Siklus & Harian ==="
-input double          InpCycleProfitUSD          = 10000;      // Target profit mengambang per siklus basket
+input double          InpCycleProfitUSD          = 10000;     // Target profit mengambang per siklus basket
 input double          InpDailyProfitUSD          = 10000;     // Target profit harian
 input bool            InpStopAfterDailyTarget    = true;      // Berhenti buka posisi baru setelah target harian tercapai
 input double          InpDailyLossUSD            = 30.00;     // Batas rugi harian maksimum
 
 //--- 5. Pengaturan Basket Recovery & Filter Eksekusi
 input group "=== 5. Basket Recovery & Filter Eksekusi ==="
-input int             InpMaxPositions            = 1000;         // Maksimum jumlah posisi dalam satu siklus basket
+input int             InpMaxPositions            = 1000;      // Maksimum jumlah posisi dalam satu siklus basket
 input int             InpRecoveryStepPoints      = 300;       // Jarak minimum recovery dari posisi terakhir (points)
 input bool            InpDynamicStepByATR        = true;      // Sesuaikan jarak recovery dengan volatilitas ATR
 input double          InpATRStepFactor           = 0.90;      // Pengali ATR untuk jarak recovery dinamis
@@ -88,6 +102,7 @@ int      g_handleFastEMA  = INVALID_HANDLE;
 int      g_handleSlowEMA  = INVALID_HANDLE;
 int      g_handleRSI      = INVALID_HANDLE;
 int      g_handleATR      = INVALID_HANDLE;
+int      g_handleADX      = INVALID_HANDLE;
 int      g_handleTrendEMA = INVALID_HANDLE;
 
 datetime g_lastBarTime        = 0;
@@ -118,6 +133,9 @@ int OnInit()
    g_handleRSI     = iRSI(_Symbol, InpSignalTF, InpRSIPeriod, PRICE_CLOSE);
    g_handleATR     = iATR(_Symbol, InpSignalTF, InpATRPeriod);
 
+   if(InpUseADXFilter)
+      g_handleADX = iADX(_Symbol, InpSignalTF, InpADXPeriod);
+
    if(InpUseHTFTrendFilter)
       g_handleTrendEMA = iMA(_Symbol, InpTrendTF, InpTrendEMAPeriod, 0, MODE_EMA, PRICE_CLOSE);
 
@@ -125,6 +143,7 @@ int OnInit()
       g_handleSlowEMA == INVALID_HANDLE ||
       g_handleRSI     == INVALID_HANDLE ||
       g_handleATR     == INVALID_HANDLE ||
+      (InpUseADXFilter && g_handleADX == INVALID_HANDLE) ||
       (InpUseHTFTrendFilter && g_handleTrendEMA == INVALID_HANDLE))
      {
       Print("Gagal membuat handle indikator. Periksa simbol, timeframe, dan histori harga.");
@@ -147,6 +166,7 @@ void OnDeinit(const int reason)
    if(g_handleSlowEMA  != INVALID_HANDLE) IndicatorRelease(g_handleSlowEMA);
    if(g_handleRSI      != INVALID_HANDLE) IndicatorRelease(g_handleRSI);
    if(g_handleATR      != INVALID_HANDLE) IndicatorRelease(g_handleATR);
+   if(g_handleADX      != INVALID_HANDLE) IndicatorRelease(g_handleADX);
    if(g_handleTrendEMA != INVALID_HANDLE) IndicatorRelease(g_handleTrendEMA);
 
    Comment("");
@@ -360,9 +380,23 @@ bool CanTradeNow()
    return true;
   }
 
+double GetEffectiveMinADX()
+  {
+   switch(InpADXRegimeMode)
+     {
+      case ADX_LOOSE_18:
+         return InpWeakADXLevel;
+      case ADX_MODERATE_22:
+         return InpModerateADXLevel;
+      case ADX_STRICT_25:
+      default:
+         return InpMinADXLevel;
+     }
+  }
+
 int GetSignal()
   {
-   double fast[3], slow[3], rsi[3], atr[3];
+   double fast[3], slow[3], rsi[2], atr[2];
    MqlRates rates[];
    ArraySetAsSeries(fast, true);
    ArraySetAsSeries(slow, true);
@@ -372,15 +406,25 @@ int GetSignal()
 
    if(CopyBuffer(g_handleFastEMA, 0, 0, 3, fast) < 3) return 0;
    if(CopyBuffer(g_handleSlowEMA, 0, 0, 3, slow) < 3) return 0;
-   if(CopyBuffer(g_handleRSI,     0, 0, 3, rsi)  < 3) return 0;
-   if(CopyBuffer(g_handleATR,     0, 0, 3, atr)  < 3) return 0;
-   if(CopyRates(_Symbol, InpSignalTF, 0, 3, rates) < 3) return 0;
+   if(CopyBuffer(g_handleRSI,     0, 0, 2, rsi)  < 2) return 0;
+   if(CopyBuffer(g_handleATR,     0, 0, 2, atr)  < 2) return 0;
+   if(CopyRates(_Symbol, InpSignalTF, 0, 2, rates) < 2) return 0;
 
    double atrPoints = atr[1] / _Point;
-   if(atrPoints < InpMinATRPoints || atrPoints > InpMaxATRPoints)
+   if(InpMinATRPoints > 0.0 && atrPoints < InpMinATRPoints)
+      return 0;
+   if(InpMaxATRPoints > 0.0 && atrPoints > InpMaxATRPoints)
       return 0;
 
-   // Cegah entry jika candle M1 sudah terlalu jauh meninggalkan EMA Cepat
+   if(InpUseADXFilter)
+     {
+      double adx[2];
+      ArraySetAsSeries(adx, true);
+      if(CopyBuffer(g_handleADX, MAIN_LINE, 0, 2, adx) < 2) return 0;
+      if(adx[1] < GetEffectiveMinADX())
+         return 0;
+     }
+
    if(InpMaxDistFromFastEMA > 0.0)
      {
       double distPoints = MathAbs(rates[1].close - fast[1]) / _Point;
@@ -415,14 +459,22 @@ int GetSignal()
       bool bullishCandle = (rates[1].close > rates[1].open);
       bool bearishCandle = (rates[1].close < rates[1].open);
 
-      upTrend   = (fast[1] > slow[1] && rates[1].close > fast[1] && bullishCandle && rsi[1] > rsi[2]);
-      downTrend = (fast[1] < slow[1] && rates[1].close < fast[1] && bearishCandle && rsi[1] < rsi[2]);
+      upTrend   = (fast[1] > slow[1] && rates[1].close > fast[1] && bullishCandle);
+      downTrend = (fast[1] < slow[1] && rates[1].close < fast[1] && bearishCandle);
      }
 
-   if(InpAllowBuy && htfBull && upTrend && rsi[1] >= InpRSIBuyLevel && rsi[1] <= InpRSIMaxBuy)
+   double emaSpreadPoints = MathAbs(fast[1] - slow[1]) / _Point;
+   bool validSpread = (InpMinEMASpreadPoints <= 0.0 || emaSpreadPoints >= InpMinEMASpreadPoints);
+
+   bool fastRising  = (fast[1] >= fast[2]);
+   bool fastFalling = (fast[1] <= fast[2]);
+
+   if(InpAllowBuy && htfBull && upTrend && validSpread && fastRising &&
+      rsi[1] >= InpAntiSidewaysRSIBuy && rsi[1] <= InpRSIMaxBuy)
       return 1;
 
-   if(InpAllowSell && htfBear && downTrend && rsi[1] <= InpRSISellLevel && rsi[1] >= InpRSIMinSell)
+   if(InpAllowSell && htfBear && downTrend && validSpread && fastFalling &&
+      rsi[1] <= InpAntiSidewaysRSISell && rsi[1] >= InpRSIMinSell)
       return -1;
 
    return 0;
