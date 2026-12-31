@@ -13,7 +13,7 @@ input group "=== 1. Pengaturan Utama & Order ==="
 input double          InpLots                    = 0.05;      // Lot dasar (HFM Cent: 1 lot = 1 oz XAUUSD)
 input int             InpMagic                   = 900003;    // Magic Number unik EA
 input int             InpSL                      = 220;       // Stop Loss per posisi (points) [0 = nonaktif]
-input int             InpTP                      = 320;       // Take Profit per posisi (points) [0 = nonaktif]
+input int             InpTP                      = 1020;       // Take Profit per posisi (points) [0 = nonaktif]
 input int             InpSlippagePoints          = 30;        // Toleransi slippage (points)
 
 //--- 2. Filter Sinyal Scalping M1 & Multi-Timeframe
