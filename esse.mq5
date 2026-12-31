@@ -1,150 +1,222 @@
 //+------------------------------------------------------------------+
-//| Algo Strategy Lab — XAUUSD M1 Basket Recovery EA                |
+//| Algo Strategy Lab — XAUUSD M1 Scalper & Recovery (HFM Cent)      |
 //+------------------------------------------------------------------+
 #property strict
-#property description "XAUUSD M1 basket recovery scalper with EMA/RSI/ATR filters, cycle profit target and daily target."
+#property version   "3.00"
+#property description "EA scalping & basket recovery XAUUSD M1 khusus HFM Cent dengan filter EMA, RSI, ATR, tren M5, break-even, trailing, dan proteksi risiko."
 
 #include <Trade\Trade.mqh>
 CTrade trade;
 
-input double InpLots                     = 0.01;
-input int    InpMagic                    = 900003;
-input int    InpSL                       = 200;
-input int    InpTP                       = 400;
+//--- 1. Pengaturan Utama & Order
+input group "=== 1. Pengaturan Utama & Order ==="
+input double          InpLots                    = 0.05;      // Lot dasar (HFM Cent: 1 lot = 1 oz XAUUSD)
+input int             InpMagic                   = 900003;    // Magic Number unik EA
+input int             InpSL                      = 220;       // Stop Loss per posisi (points) [0 = nonaktif]
+input int             InpTP                      = 320;       // Take Profit per posisi (points) [0 = nonaktif]
+input int             InpSlippagePoints          = 30;        // Toleransi slippage (points)
 
-input ENUM_TIMEFRAMES InpSignalTF        = PERIOD_M1;
-input int    InpFastEMA                  = 20;
-input int    InpSlowEMA                  = 50;
-input int    InpRSIPeriod                = 7;
-input double InpRSIBuyLevel              = 55.0;
-input double InpRSISellLevel             = 45.0;
-input int    InpATRPeriod                = 14;
-input double InpMinATRPoints             = 80.0;
-input double InpMaxATRPoints             = 800.0;
+//--- 2. Filter Sinyal Scalping M1 & Multi-Timeframe
+input group "=== 2. Filter Sinyal M1 & Tren ==="
+input ENUM_TIMEFRAMES InpSignalTF               = PERIOD_M1; // Timeframe scalping utama
+input int             InpFastEMA                 = 13;        // Periode EMA Cepat (responsif M1)
+input int             InpSlowEMA                 = 34;        // Periode EMA Lambat (arah mikro M1)
+input double          InpMaxDistFromFastEMA      = 250.0;     // Maksimum jarak close candle dari EMA Cepat (points) [0 = nonaktif]
+input bool            InpRequireFreshCross       = false;     // true = wajib crossover baru, false = selaras tren + momentum
+input int             InpRSIPeriod               = 6;         // Periode RSI cepat untuk M1
+input double          InpRSIBuyLevel             = 55.0;      // Level minimum RSI untuk BUY
+input double          InpRSISellLevel            = 45.0;      // Level maksimum RSI untuk SELL
+input double          InpRSIMaxBuy               = 78.0;      // Batas atas RSI agar tidak BUY di pucuk ekstrem
+input double          InpRSIMinSell              = 22.0;      // Batas bawah RSI agar tidak SELL di dasar ekstrem
+input int             InpATRPeriod               = 14;        // Periode ATR
+input double          InpMinATRPoints            = 90.0;      // Batas minimum ATR (points) — hindari pasar sepi
+input double          InpMaxATRPoints            = 850.0;     // Batas maksimum ATR (points) — hindari spike ekstrem
+input bool            InpUseHTFTrendFilter       = true;      // Aktifkan filter tren timeframe lebih tinggi
+input ENUM_TIMEFRAMES InpTrendTF                 = PERIOD_M5; // Timeframe filter tren (disarankan M5 untuk scalper M1)
+input int             InpTrendEMAPeriod          = 50;        // Periode EMA filter tren
 
-input bool   InpUseFixedLot              = true;
-input double InpRiskPercent              = 1.0;
-input double InpMaxLot                   = 1.00;
+//--- 3. Manajemen Lot & Risiko
+input group "=== 3. Manajemen Lot & Risiko ==="
+input bool            InpUseFixedLot             = true;      // true = Lot Tetap, false = Persentase Risiko per SL
+input double          InpRiskPercent             = 1.0;       // Risiko per posisi (% dari balance) jika pakai lot dinamis
+input double          InpMaxLot                  = 5.00;      // Batas maksimum lot per posisi
 
-input double InpCycleProfitUSD           = 2.0;
-input double InpDailyProfitUSD           = 20.0;
-input bool   InpStopAfterDailyTarget     = false;
-input double InpDailyLossUSD             = 30.0;
+//--- 4. Target Profit & Batas Rugi (Sesuaikan Satuan Akun Cent Anda)
+input group "=== 4. Target Siklus & Harian ==="
+input double          InpCycleProfitUSD          = 2.00;      // Target profit mengambang per siklus basket
+input double          InpDailyProfitUSD          = 10000;     // Target profit harian
+input bool            InpStopAfterDailyTarget    = true;      // Berhenti buka posisi baru setelah target harian tercapai
+input double          InpDailyLossUSD            = 30.00;     // Batas rugi harian maksimum
 
-input int    InpMaxPositions             = 5;
-input int    InpRecoveryStepPoints       = 300;
-input double InpRecoveryMultiplier       = 1.60;
-input bool   InpAllowBuy                 = true;
-input bool   InpAllowSell                = true;
-input bool   InpOneDirectionPerCycle     = true;
-input int    InpCooldownSeconds          = 10;
-input int    InpMaxSpreadPoints          = 80;
+//--- 5. Pengaturan Basket Recovery & Filter Eksekusi
+input group "=== 5. Basket Recovery & Filter Eksekusi ==="
+input int             InpMaxPositions            = 4;         // Maksimum jumlah posisi dalam satu siklus basket
+input int             InpRecoveryStepPoints      = 300;       // Jarak minimum recovery dari posisi terakhir (points)
+input bool            InpDynamicStepByATR        = true;      // Sesuaikan jarak recovery dengan volatilitas ATR
+input double          InpATRStepFactor           = 0.90;      // Pengali ATR untuk jarak recovery dinamis
+input double          InpRecoveryMultiplier      = 1.35;      // Pengali lot untuk posisi recovery (lebih aman untuk M1)
+input bool            InpAllowBuy                = true;      // Izinkan sinyal BUY
+input bool            InpAllowSell               = true;      // Izinkan sinyal SELL
+input bool            InpOneDirectionPerCycle    = true;      // Satu arah saja per siklus basket
+input int             InpCooldownSeconds         = 12;        // Jeda minimum antar eksekusi order (detik)
+input int             InpMaxSpreadPoints         = 70;        // Spread maksimum yang diizinkan (points)
 
-input bool   InpUseTrailing              = true;
-input int    InpTrailStartPoints         = 150;
-input int    InpTrailStepPoints          = 80;
+//--- 6. Filter Jam Trading (Jam Server Broker)
+input group "=== 6. Filter Jam Trading ==="
+input bool            InpUseSessionFilter        = false;     // Aktifkan filter jam trading
+input int             InpStartHour               = 7;         // Jam mulai (0-23)
+input int             InpEndHour                 = 23;        // Jam selesai (0-23)
 
-input bool   InpCloseAllIfEquityBelowBalance = false;
-input double InpEquityBufferUSD          = 0.0;
-input bool   InpCloseAllIfCycleDrawdownUSDExceeded = true;
-input double InpMaxCycleDrawdownUSD      = 25.0;
+//--- 7. Break-Even & Trailing Stop
+input group "=== 7. Break-Even & Trailing Stop ==="
+input bool            InpUseBreakEven            = true;      // Pindahkan SL ke break-even saat profit mencapai pemicu
+input int             InpBETriggerPoints         = 110;       // Profit minimum untuk aktifkan break-even (points)
+input int             InpBELockPoints            = 25;        // Kunci profit kecil di atas/bawah harga masuk (points)
+input bool            InpUseTrailing             = true;      // Aktifkan trailing stop
+input int             InpTrailStartPoints        = 150;       // Profit minimum untuk mulai trailing (points)
+input int             InpTrailStepPoints         = 80;        // Jarak trailing SL dari harga saat ini (points)
 
-int      g_handleFastEMA = INVALID_HANDLE;
-int      g_handleSlowEMA = INVALID_HANDLE;
-int      g_handleRSI     = INVALID_HANDLE;
-int      g_handleATR     = INVALID_HANDLE;
+//--- 8. Proteksi Darurat Equity & Drawdown
+input group "=== 8. Proteksi Darurat ==="
+input bool            InpCloseAllIfEquityBelowBalance = false; // Tutup semua jika Equity turun di bawah Balance
+input double          InpEquityBufferUSD         = 0.0;       // Toleransi selisih Equity vs Balance
+input bool            InpCloseAllIfCycleDrawdownUSDExceeded = true; // Tutup paksa jika floating rugi siklus melebihi batas
+input double          InpMaxCycleDrawdownUSD     = 25.00;     // Batas rugi mengambang maksimum per siklus
 
-datetime g_lastBarTime   = 0;
-datetime g_lastEntryTime = 0;
-datetime g_dayStartTime  = 0;
-double   g_dayStartBalance = 0.0;
-double   g_cycleStartBalance = 0.0;
+//--- Variabel Global & Handle Indikator
+int      g_handleFastEMA  = INVALID_HANDLE;
+int      g_handleSlowEMA  = INVALID_HANDLE;
+int      g_handleRSI      = INVALID_HANDLE;
+int      g_handleATR      = INVALID_HANDLE;
+int      g_handleTrendEMA = INVALID_HANDLE;
+
+datetime g_lastBarTime        = 0;
+datetime g_lastEntryTime      = 0;
+datetime g_dayStartTime       = 0;
+double   g_dayStartBalance    = 0.0;
+double   g_cycleStartBalance  = 0.0;
 bool     g_dailyTargetReached = false;
-int      g_cycleDirection = 0; // 1 buy, -1 sell, 0 none
+bool     g_dailyLossReached   = false;
+int      g_cycleDirection     = 0; // 1 = BUY, -1 = SELL, 0 = Tidak ada siklus aktif
 
 //+------------------------------------------------------------------+
-//| Expert initialization function                                   |
+//| Fungsi Inisialisasi EA                                           |
 //+------------------------------------------------------------------+
 int OnInit()
   {
+   if(InpStartHour < 0 || InpStartHour > 23 || InpEndHour < 0 || InpEndHour > 23)
+     {
+      Print("Error: Jam mulai dan jam selesai sesi harus berada di rentang 0-23.");
+      return(INIT_PARAMETERS_INCORRECT);
+     }
+
    trade.SetExpertMagicNumber(InpMagic);
-   trade.SetDeviationInPoints(20);
+   trade.SetDeviationInPoints(InpSlippagePoints);
 
    g_handleFastEMA = iMA(_Symbol, InpSignalTF, InpFastEMA, 0, MODE_EMA, PRICE_CLOSE);
    g_handleSlowEMA = iMA(_Symbol, InpSignalTF, InpSlowEMA, 0, MODE_EMA, PRICE_CLOSE);
    g_handleRSI     = iRSI(_Symbol, InpSignalTF, InpRSIPeriod, PRICE_CLOSE);
    g_handleATR     = iATR(_Symbol, InpSignalTF, InpATRPeriod);
 
+   if(InpUseHTFTrendFilter)
+      g_handleTrendEMA = iMA(_Symbol, InpTrendTF, InpTrendEMAPeriod, 0, MODE_EMA, PRICE_CLOSE);
+
    if(g_handleFastEMA == INVALID_HANDLE ||
       g_handleSlowEMA == INVALID_HANDLE ||
       g_handleRSI     == INVALID_HANDLE ||
-      g_handleATR     == INVALID_HANDLE)
+      g_handleATR     == INVALID_HANDLE ||
+      (InpUseHTFTrendFilter && g_handleTrendEMA == INVALID_HANDLE))
      {
-      Print("Erro ao criar handles dos indicadores.");
+      Print("Gagal membuat handle indikator. Periksa simbol, timeframe, dan histori harga.");
       return(INIT_FAILED);
      }
 
    ResetDailyReference();
    ResetCycleReference();
+   SyncCycleStateWithPositions();
+
    return(INIT_SUCCEEDED);
   }
 
 //+------------------------------------------------------------------+
-//| Expert deinitialization function                                 |
+//| Fungsi Deinisialisasi EA                                         |
 //+------------------------------------------------------------------+
 void OnDeinit(const int reason)
   {
-   if(g_handleFastEMA != INVALID_HANDLE) IndicatorRelease(g_handleFastEMA);
-   if(g_handleSlowEMA != INVALID_HANDLE) IndicatorRelease(g_handleSlowEMA);
-   if(g_handleRSI     != INVALID_HANDLE) IndicatorRelease(g_handleRSI);
-   if(g_handleATR     != INVALID_HANDLE) IndicatorRelease(g_handleATR);
+   if(g_handleFastEMA  != INVALID_HANDLE) IndicatorRelease(g_handleFastEMA);
+   if(g_handleSlowEMA  != INVALID_HANDLE) IndicatorRelease(g_handleSlowEMA);
+   if(g_handleRSI      != INVALID_HANDLE) IndicatorRelease(g_handleRSI);
+   if(g_handleATR      != INVALID_HANDLE) IndicatorRelease(g_handleATR);
+   if(g_handleTrendEMA != INVALID_HANDLE) IndicatorRelease(g_handleTrendEMA);
+
+   Comment("");
   }
 
 //+------------------------------------------------------------------+
-//| Expert tick function                                             |
+//| Fungsi Utama OnTick                                              |
 //+------------------------------------------------------------------+
 void OnTick()
   {
-   if(_Symbol != "XAUUSD" && StringFind(_Symbol, "XAUUSD") < 0)
+   if(!IsXAUUSDChart())
      {
-      Comment("EA projetado para XAUUSD. Simbolo atual: ", _Symbol);
+      Comment("Peringatan: EA ini dioptimalkan untuk XAUUSD / XAUUSDc (HFM Cent). Simbol aktif: ", _Symbol);
      }
 
    CheckNewDay();
-   ManageCycleTargets();
-   ManageRiskProtections();
+   SyncCycleStateWithPositions();
+
+   if(ManageRiskProtections())
+     {
+      Comment(BuildStatusText("Proteksi risiko aktif: semua posisi siklus ditutup."));
+      return;
+     }
+
+   if(ManageCycleTargets())
+     {
+      Comment(BuildStatusText("Target profit tercapai: posisi ditutup."));
+      return;
+     }
+
+   ApplyBreakEven();
    ApplyTrailingStops();
+
+   if(g_dailyLossReached)
+     {
+      Comment(BuildStatusText("Batas rugi harian tercapai; trading dihentikan hingga hari berikutnya."));
+      return;
+     }
 
    if(g_dailyTargetReached && InpStopAfterDailyTarget)
      {
-      Comment(BuildStatusText("Meta diaria atingida; aguardando proximo dia."));
+      Comment(BuildStatusText("Target profit harian tercapai; menunggu hari berikutnya."));
       return;
      }
 
    if(!IsNewBar())
      {
-      Comment(BuildStatusText("Aguardando novo candle."));
+      Comment(BuildStatusText("Memantau posisi & menunggu candle M1 baru."));
       return;
      }
 
    if(!CanTradeNow())
      {
-      Comment(BuildStatusText("Filtros bloquearam nova entrada."));
-      return;
-     }
-
-   int signal = GetSignal();
-   if(signal == 0)
-     {
-      Comment(BuildStatusText("Sem sinal valido."));
+      Comment(BuildStatusText("Entry ditahan filter (spread, jeda waktu, sesi, atau target harian)."));
       return;
      }
 
    int totalPositions = CountOurPositions();
+
    if(totalPositions == 0)
      {
+      int signal = GetSignal();
+      if(signal == 0)
+        {
+         Comment(BuildStatusText("Belum ada sinyal scalping M1 yang valid."));
+         return;
+        }
+
       OpenInitialPosition(signal);
-      Comment(BuildStatusText("Tentativa de entrada inicial."));
+      Comment(BuildStatusText("Mencoba membuka posisi awal scalping."));
       return;
      }
 
@@ -153,12 +225,19 @@ void OnTick()
       TryRecoveryEntry();
      }
 
-   Comment(BuildStatusText("Gerenciando cesta."));
+   Comment(BuildStatusText("Mengelola posisi & recovery basket aktif."));
   }
 
 //+------------------------------------------------------------------+
-//| Helpers                                                          |
+//| Fungsi Bantu (Helpers)                                           |
 //+------------------------------------------------------------------+
+bool IsXAUUSDChart()
+  {
+   string sym = _Symbol;
+   StringToUpper(sym);
+   return (StringFind(sym, "XAUUSD") >= 0 || StringFind(sym, "GOLD") >= 0);
+  }
+
 bool IsNewBar()
   {
    datetime times[];
@@ -180,23 +259,70 @@ void CheckNewDay()
    TimeToStruct(TimeCurrent(), nowStruct);
    TimeToStruct(g_dayStartTime, dayStruct);
 
-   if(g_dayStartTime == 0 || nowStruct.day != dayStruct.day || nowStruct.mon != dayStruct.mon || nowStruct.year != dayStruct.year)
+   if(g_dayStartTime == 0 ||
+      nowStruct.year != dayStruct.year ||
+      nowStruct.mon  != dayStruct.mon  ||
+      nowStruct.day  != dayStruct.day)
      {
       ResetDailyReference();
       g_dailyTargetReached = false;
+      g_dailyLossReached   = false;
      }
   }
 
 void ResetDailyReference()
   {
-   g_dayStartTime = TimeCurrent();
+   g_dayStartTime    = TimeCurrent();
    g_dayStartBalance = AccountInfoDouble(ACCOUNT_BALANCE);
   }
 
 void ResetCycleReference()
   {
    g_cycleStartBalance = AccountInfoDouble(ACCOUNT_BALANCE);
-   g_cycleDirection = 0;
+   g_cycleDirection    = 0;
+  }
+
+void SyncCycleStateWithPositions()
+  {
+   int count = CountOurPositions();
+   if(count == 0 && g_cycleDirection != 0)
+     {
+      ResetCycleReference();
+     }
+   else if(count > 0 && g_cycleDirection == 0)
+     {
+      g_cycleDirection = GetExistingBasketDirection();
+     }
+  }
+
+int GetExistingBasketDirection()
+  {
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0 || !PositionSelectByTicket(ticket)) continue;
+      if(PositionGetString(POSITION_SYMBOL) == _Symbol && PositionGetInteger(POSITION_MAGIC) == InpMagic)
+        {
+         ENUM_POSITION_TYPE type = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+         return (type == POSITION_TYPE_BUY ? 1 : -1);
+        }
+     }
+   return 0;
+  }
+
+bool IsWithinTradingSession()
+  {
+   if(!InpUseSessionFilter)
+      return true;
+
+   MqlDateTime dt;
+   TimeToStruct(TimeCurrent(), dt);
+   int hour = dt.hour;
+
+   if(InpStartHour <= InpEndHour)
+      return (hour >= InpStartHour && hour < InpEndHour);
+   else
+      return (hour >= InpStartHour || hour < InpEndHour);
   }
 
 bool CanTradeNow()
@@ -208,8 +334,11 @@ bool CanTradeNow()
    if(AccountInfoInteger(ACCOUNT_TRADE_ALLOWED) == 0)
       return false;
 
+   if(!IsWithinTradingSession())
+      return false;
+
    int spreadPoints = (int)SymbolInfoInteger(_Symbol, SYMBOL_SPREAD);
-   if(spreadPoints > InpMaxSpreadPoints)
+   if(spreadPoints <= 0 || spreadPoints > InpMaxSpreadPoints)
       return false;
 
    if((TimeCurrent() - g_lastEntryTime) < InpCooldownSeconds)
@@ -223,7 +352,10 @@ bool CanTradeNow()
      }
 
    if(dailyProfit <= -InpDailyLossUSD)
+     {
+      g_dailyLossReached = true;
       return false;
+     }
 
    return true;
   }
@@ -231,27 +363,66 @@ bool CanTradeNow()
 int GetSignal()
   {
    double fast[3], slow[3], rsi[3], atr[3];
+   MqlRates rates[];
    ArraySetAsSeries(fast, true);
    ArraySetAsSeries(slow, true);
    ArraySetAsSeries(rsi, true);
    ArraySetAsSeries(atr, true);
+   ArraySetAsSeries(rates, true);
 
    if(CopyBuffer(g_handleFastEMA, 0, 0, 3, fast) < 3) return 0;
    if(CopyBuffer(g_handleSlowEMA, 0, 0, 3, slow) < 3) return 0;
    if(CopyBuffer(g_handleRSI,     0, 0, 3, rsi)  < 3) return 0;
    if(CopyBuffer(g_handleATR,     0, 0, 3, atr)  < 3) return 0;
+   if(CopyRates(_Symbol, InpSignalTF, 0, 3, rates) < 3) return 0;
 
    double atrPoints = atr[1] / _Point;
    if(atrPoints < InpMinATRPoints || atrPoints > InpMaxATRPoints)
       return 0;
 
-   bool upTrend   = fast[1] > slow[1] && fast[2] <= slow[2] ? true : (fast[1] > slow[1]);
-   bool downTrend = fast[1] < slow[1] && fast[2] >= slow[2] ? true : (fast[1] < slow[1]);
+   // Cegah entry jika candle M1 sudah terlalu jauh meninggalkan EMA Cepat
+   if(InpMaxDistFromFastEMA > 0.0)
+     {
+      double distPoints = MathAbs(rates[1].close - fast[1]) / _Point;
+      if(distPoints > InpMaxDistFromFastEMA)
+         return 0;
+     }
 
-   if(InpAllowBuy && upTrend && rsi[1] >= InpRSIBuyLevel)
+   bool htfBull = true;
+   bool htfBear = true;
+
+   if(InpUseHTFTrendFilter)
+     {
+      double htfEMA[2];
+      ArraySetAsSeries(htfEMA, true);
+      if(CopyBuffer(g_handleTrendEMA, 0, 0, 2, htfEMA) < 2) return 0;
+
+      double htfClose = iClose(_Symbol, InpTrendTF, 1);
+      htfBull = (htfClose > htfEMA[1]);
+      htfBear = (htfClose < htfEMA[1]);
+     }
+
+   bool upTrend   = false;
+   bool downTrend = false;
+
+   if(InpRequireFreshCross)
+     {
+      upTrend   = (fast[1] > slow[1] && fast[2] <= slow[2]);
+      downTrend = (fast[1] < slow[1] && fast[2] >= slow[2]);
+     }
+   else
+     {
+      bool bullishCandle = (rates[1].close > rates[1].open);
+      bool bearishCandle = (rates[1].close < rates[1].open);
+
+      upTrend   = (fast[1] > slow[1] && rates[1].close > fast[1] && bullishCandle && rsi[1] > rsi[2]);
+      downTrend = (fast[1] < slow[1] && rates[1].close < fast[1] && bearishCandle && rsi[1] < rsi[2]);
+     }
+
+   if(InpAllowBuy && htfBull && upTrend && rsi[1] >= InpRSIBuyLevel && rsi[1] <= InpRSIMaxBuy)
       return 1;
 
-   if(InpAllowSell && downTrend && rsi[1] <= InpRSISellLevel)
+   if(InpAllowSell && htfBear && downTrend && rsi[1] <= InpRSISellLevel && rsi[1] >= InpRSIMinSell)
       return -1;
 
    return 0;
@@ -274,11 +445,9 @@ void OpenInitialPosition(int direction)
      {
       if(InpSL > 0) sl = NormalizeDouble(ask - InpSL * _Point, digits);
       if(InpTP > 0) tp = NormalizeDouble(ask + InpTP * _Point, digits);
-      if(trade.Buy(lot, _Symbol, 0.0, sl, tp, "CycleStartBuy"))
+      if(trade.Buy(lot, _Symbol, 0.0, sl, tp, "HFM_Cent_Scalp_BUY"))
         {
-         g_lastEntryTime = TimeCurrent();
-         g_cycleDirection = 1;
-         ResetCycleReference();
+         g_lastEntryTime  = TimeCurrent();
          g_cycleDirection = 1;
         }
      }
@@ -286,19 +455,33 @@ void OpenInitialPosition(int direction)
      {
       if(InpSL > 0) sl = NormalizeDouble(bid + InpSL * _Point, digits);
       if(InpTP > 0) tp = NormalizeDouble(bid - InpTP * _Point, digits);
-      if(trade.Sell(lot, _Symbol, 0.0, sl, tp, "CycleStartSell"))
+      if(trade.Sell(lot, _Symbol, 0.0, sl, tp, "HFM_Cent_Scalp_SELL"))
         {
-         g_lastEntryTime = TimeCurrent();
-         g_cycleDirection = -1;
-         ResetCycleReference();
+         g_lastEntryTime  = TimeCurrent();
          g_cycleDirection = -1;
         }
      }
   }
 
+double GetEffectiveRecoveryStepPoints()
+  {
+   double step = (double)InpRecoveryStepPoints;
+   if(!InpDynamicStepByATR)
+      return step;
+
+   double atr[2];
+   ArraySetAsSeries(atr, true);
+   if(CopyBuffer(g_handleATR, 0, 0, 2, atr) >= 2)
+     {
+      double atrPoints = atr[1] / _Point;
+      step = MathMax(step, atrPoints * InpATRStepFactor);
+     }
+   return step;
+  }
+
 void TryRecoveryEntry()
   {
-   if(g_cycleDirection == 0)
+   if(InpOneDirectionPerCycle && g_cycleDirection == 0)
       return;
 
    double lastOpenPrice = GetLastPositionOpenPrice();
@@ -315,7 +498,8 @@ void TryRecoveryEntry()
    else
       adverseDistancePoints = (currentPrice - lastOpenPrice) / _Point;
 
-   if(adverseDistancePoints < InpRecoveryStepPoints)
+   double requiredStep = GetEffectiveRecoveryStepPoints();
+   if(adverseDistancePoints < requiredStep)
       return;
 
    int totalPositions = CountOurPositions();
@@ -331,29 +515,29 @@ void TryRecoveryEntry()
      {
       if(InpSL > 0) sl = NormalizeDouble(ask - InpSL * _Point, digits);
       if(InpTP > 0) tp = NormalizeDouble(ask + InpTP * _Point, digits);
-      if(trade.Buy(lot, _Symbol, 0.0, sl, tp, "RecoveryBuy"))
+      if(trade.Buy(lot, _Symbol, 0.0, sl, tp, "HFM_Cent_Rec_BUY_" + IntegerToString(totalPositions + 1)))
          g_lastEntryTime = TimeCurrent();
      }
    else
      {
       if(InpSL > 0) sl = NormalizeDouble(bid + InpSL * _Point, digits);
       if(InpTP > 0) tp = NormalizeDouble(bid - InpTP * _Point, digits);
-      if(trade.Sell(lot, _Symbol, 0.0, sl, tp, "RecoverySell"))
+      if(trade.Sell(lot, _Symbol, 0.0, sl, tp, "HFM_Cent_Rec_SELL_" + IntegerToString(totalPositions + 1)))
          g_lastEntryTime = TimeCurrent();
      }
   }
 
-void ManageCycleTargets()
+bool ManageCycleTargets()
   {
    int totalPositions = CountOurPositions();
-   double openProfit = GetOpenProfit();
-   double dailyProfit = AccountInfoDouble(ACCOUNT_BALANCE) - g_dayStartBalance;
+   double openProfit  = GetOpenProfit();
+   double dailyProfit = (AccountInfoDouble(ACCOUNT_BALANCE) - g_dayStartBalance) + openProfit;
 
    if(totalPositions > 0 && openProfit >= InpCycleProfitUSD)
      {
       CloseAllPositions();
       ResetCycleReference();
-      return;
+      return true;
      }
 
    if(dailyProfit >= InpDailyProfitUSD)
@@ -364,18 +548,32 @@ void ManageCycleTargets()
          CloseAllPositions();
          ResetCycleReference();
         }
+      return true;
      }
+
+   return false;
   }
 
-void ManageRiskProtections()
+bool ManageRiskProtections()
   {
    int totalPositions = CountOurPositions();
-   if(totalPositions <= 0)
-      return;
-
+   double cycleFloating = GetOpenProfit();
    double balance = AccountInfoDouble(ACCOUNT_BALANCE);
    double equity  = AccountInfoDouble(ACCOUNT_EQUITY);
-   double cycleFloating = GetOpenProfit();
+
+   if((balance - g_dayStartBalance) + cycleFloating <= -InpDailyLossUSD)
+     {
+      g_dailyLossReached = true;
+      if(totalPositions > 0)
+        {
+         CloseAllPositions();
+         ResetCycleReference();
+        }
+      return true;
+     }
+
+   if(totalPositions <= 0)
+      return false;
 
    if(InpCloseAllIfEquityBelowBalance)
      {
@@ -383,7 +581,7 @@ void ManageRiskProtections()
         {
          CloseAllPositions();
          ResetCycleReference();
-         return;
+         return true;
         }
      }
 
@@ -393,7 +591,53 @@ void ManageRiskProtections()
         {
          CloseAllPositions();
          ResetCycleReference();
-         return;
+         return true;
+        }
+     }
+
+   return false;
+  }
+
+void ApplyBreakEven()
+  {
+   if(!InpUseBreakEven)
+      return;
+
+   int digits = (int)SymbolInfoInteger(_Symbol, SYMBOL_DIGITS);
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0 || !PositionSelectByTicket(ticket)) continue;
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol || PositionGetInteger(POSITION_MAGIC) != InpMagic)
+         continue;
+
+      ENUM_POSITION_TYPE type = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+      double openPrice = PositionGetDouble(POSITION_PRICE_OPEN);
+      double sl = PositionGetDouble(POSITION_SL);
+      double tp = PositionGetDouble(POSITION_TP);
+
+      if(type == POSITION_TYPE_BUY)
+        {
+         double profitPoints = (bid - openPrice) / _Point;
+         if(profitPoints >= InpBETriggerPoints)
+           {
+            double beSL = NormalizeDouble(openPrice + InpBELockPoints * _Point, digits);
+            if(sl < beSL)
+               trade.PositionModify(ticket, beSL, tp);
+           }
+        }
+      else if(type == POSITION_TYPE_SELL)
+        {
+         double profitPoints = (openPrice - ask) / _Point;
+         if(profitPoints >= InpBETriggerPoints)
+           {
+            double beSL = NormalizeDouble(openPrice - InpBELockPoints * _Point, digits);
+            if(sl == 0.0 || sl > beSL)
+               trade.PositionModify(ticket, beSL, tp);
+           }
         }
      }
   }
@@ -410,12 +654,10 @@ void ApplyTrailingStops()
    for(int i = PositionsTotal() - 1; i >= 0; i--)
      {
       ulong ticket = PositionGetTicket(i);
-      if(ticket == 0) continue;
-      if(!PositionSelectByTicket(ticket)) continue;
+      if(ticket == 0 || !PositionSelectByTicket(ticket)) continue;
 
-      string symbol = PositionGetString(POSITION_SYMBOL);
-      long magic = PositionGetInteger(POSITION_MAGIC);
-      if(symbol != _Symbol || magic != InpMagic) continue;
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol || PositionGetInteger(POSITION_MAGIC) != InpMagic)
+         continue;
 
       ENUM_POSITION_TYPE type = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
       double openPrice = PositionGetDouble(POSITION_PRICE_OPEN);
@@ -451,8 +693,7 @@ int CountOurPositions()
    for(int i = PositionsTotal() - 1; i >= 0; i--)
      {
       ulong ticket = PositionGetTicket(i);
-      if(ticket == 0) continue;
-      if(!PositionSelectByTicket(ticket)) continue;
+      if(ticket == 0 || !PositionSelectByTicket(ticket)) continue;
       if(PositionGetString(POSITION_SYMBOL) == _Symbol && PositionGetInteger(POSITION_MAGIC) == InpMagic)
          count++;
      }
@@ -465,10 +706,12 @@ double GetOpenProfit()
    for(int i = PositionsTotal() - 1; i >= 0; i--)
      {
       ulong ticket = PositionGetTicket(i);
-      if(ticket == 0) continue;
-      if(!PositionSelectByTicket(ticket)) continue;
+      if(ticket == 0 || !PositionSelectByTicket(ticket)) continue;
       if(PositionGetString(POSITION_SYMBOL) == _Symbol && PositionGetInteger(POSITION_MAGIC) == InpMagic)
+        {
          profit += PositionGetDouble(POSITION_PROFIT);
+         profit += PositionGetDouble(POSITION_SWAP);
+        }
      }
    return profit;
   }
@@ -481,8 +724,7 @@ double GetLastPositionOpenPrice()
    for(int i = PositionsTotal() - 1; i >= 0; i--)
      {
       ulong ticket = PositionGetTicket(i);
-      if(ticket == 0) continue;
-      if(!PositionSelectByTicket(ticket)) continue;
+      if(ticket == 0 || !PositionSelectByTicket(ticket)) continue;
       if(PositionGetString(POSITION_SYMBOL) != _Symbol || PositionGetInteger(POSITION_MAGIC) != InpMagic)
          continue;
 
@@ -490,7 +732,7 @@ double GetLastPositionOpenPrice()
       if(posTime >= latestTime)
         {
          latestTime = posTime;
-         lastPrice = PositionGetDouble(POSITION_PRICE_OPEN);
+         lastPrice  = PositionGetDouble(POSITION_PRICE_OPEN);
         }
      }
    return lastPrice;
@@ -544,8 +786,7 @@ void CloseAllPositions()
    for(int i = PositionsTotal() - 1; i >= 0; i--)
      {
       ulong ticket = PositionGetTicket(i);
-      if(ticket == 0) continue;
-      if(!PositionSelectByTicket(ticket)) continue;
+      if(ticket == 0 || !PositionSelectByTicket(ticket)) continue;
 
       if(PositionGetString(POSITION_SYMBOL) == _Symbol && PositionGetInteger(POSITION_MAGIC) == InpMagic)
          trade.PositionClose(ticket);
@@ -554,19 +795,24 @@ void CloseAllPositions()
 
 string BuildStatusText(string state)
   {
-   double balance = AccountInfoDouble(ACCOUNT_BALANCE);
-   double equity  = AccountInfoDouble(ACCOUNT_EQUITY);
-   double dailyProfit = balance - g_dayStartBalance;
+   double balance     = AccountInfoDouble(ACCOUNT_BALANCE);
+   double equity      = AccountInfoDouble(ACCOUNT_EQUITY);
    double cycleProfit = GetOpenProfit();
-   int positions = CountOurPositions();
+   double dailyProfit = (balance - g_dayStartBalance) + cycleProfit;
+   int positions      = CountOurPositions();
+   string currency    = AccountInfoString(ACCOUNT_CURRENCY);
 
-   string txt;
-   txt = "XAUUSD M1 Basket EA\n";
-   txt += "Estado: " + state + "\n";
-   txt += "Posicoes: " + IntegerToString(positions) + "\n";
-   txt += "Lucro ciclo aberto: " + DoubleToString(cycleProfit, 2) + " USD\n";
-   txt += "Lucro diario: " + DoubleToString(dailyProfit, 2) + " USD\n";
-   txt += "Balance: " + DoubleToString(balance, 2) + " | Equity: " + DoubleToString(equity, 2) + "\n";
-   txt += "Direcao ciclo: " + (g_cycleDirection > 0 ? "BUY" : (g_cycleDirection < 0 ? "SELL" : "NONE"));
+   string dirText = (g_cycleDirection > 0 ? "BUY" : (g_cycleDirection < 0 ? "SELL" : "TIDAK ADA"));
+
+   string txt = "";
+   txt += "=== XAUUSD M1 Scalper & Recovery (HFM Cent) ===\n";
+   txt += "Simbol & Akun  : " + _Symbol + " (" + currency + ")\n";
+   txt += "Status         : " + state + "\n";
+   txt += "Jumlah Posisi  : " + IntegerToString(positions) + " / " + IntegerToString(InpMaxPositions) + "\n";
+   txt += "Profit Siklus  : " + DoubleToString(cycleProfit, 2) + " " + currency + " (Target: " + DoubleToString(InpCycleProfitUSD, 2) + ")\n";
+   txt += "Profit Harian  : " + DoubleToString(dailyProfit, 2) + " " + currency + " (Target: " + DoubleToString(InpDailyProfitUSD, 2) + ")\n";
+   txt += "Saldo / Ekuitas: " + DoubleToString(balance, 2) + " / " + DoubleToString(equity, 2) + " " + currency + "\n";
+   txt += "Arah Siklus    : " + dirText + "\n";
    return txt;
   }
+//+------------------------------------------------------------------+
